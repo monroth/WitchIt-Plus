@@ -1,6 +1,6 @@
 // The window's pages: Home (play, preset, updates), Mods, Presets, Sources and Settings, and the
 // dialogs that ask before anything changes.
-use crate::app::{App, Page};
+use crate::app::{App, Choice, Page};
 use crate::config::Preset;
 use crate::game;
 use crate::mods::Mod;
@@ -9,22 +9,11 @@ use crate::theme::{self, badge, bold, card, primary};
 use eframe::egui::{self, RichText};
 use std::collections::BTreeMap;
 
-/// What a mod card shows as installed or chosen.
-#[derive(Clone, PartialEq, Debug)]
-enum Choice { None, Release(String), Track(String, String), Dev(String) }
-
-impl Choice {
-    fn label(&self) -> String {
-        match self {
-            Choice::None => "Not installed".into(),
-            Choice::Release(v) => v.clone(),
-            Choice::Track(t, v) => format!("{} ({v})", if t == "latest" { "Latest release" } else { "Latest nightly" }),
-            Choice::Dev(v) => format!("dev {v}"),
-        }
-    }
-    /// The version it installs.
-    fn version(&self) -> Option<&String> {
-        match self { Choice::Release(v) | Choice::Track(_, v) => Some(v), _ => None }
+fn label(choice: &Choice) -> String {
+    match choice {
+        Choice::None => "Not installed".into(),
+        Choice::Version(v) => v.clone(),
+        Choice::Track(t, v) => format!("{} ({v})", if t == "latest" { "Latest release" } else { "Latest nightly" }),
     }
 }
 
@@ -219,7 +208,7 @@ impl App {
             ui.heading(if mods_load { "Ready to play" } else { "Fix the game above first" });
             ui.add_space(8.0);
             if self.running {
-                if primary(ui, "Close the game").clicked() { game::close(); self.running = game::running() }
+                if ui.add_enabled_ui(!self.busy(), |ui| primary(ui, "Close the game")).inner.clicked() { self.close_game() }
             } else {
                 if primary(ui, "Play").on_hover_text(if mods_load { "Starts Witch It with your mods." } else { "Mods will not load until the game above is fixed." }).clicked() {
                     if let Err(e) = game::launch(&install, false) { self.status = e }
@@ -288,7 +277,7 @@ impl App {
             if ui.button("Read the sources again").clicked() { self.fetch() }
         });
         ui.add_space(6.0);
-        let pending = self.pending.len() + self.pending_tracks.keys().filter(|k| !self.pending.contains_key(*k)).count();
+        let pending = self.pending.len();
         let bar_height = if pending > 0 { 56.0 } else { 0.0 };
         let indexes = self.ready_indexes();
         let words: Vec<String> = self.search.to_lowercase().split_whitespace().map(String::from).collect();
@@ -306,113 +295,100 @@ impl App {
         rows.sort_by_key(|(key, _, m)| (!self.installed.contains_key(key), display_name(resolve::split(key).1, m).to_lowercase()));
         egui::ScrollArea::vertical().max_height(ui.available_height() - bar_height).show(ui, |ui| {
             for (key, source, m) in &rows { self.mod_card(ui, key, source, m); }
-            let local = self.local_folders();
+            let local = self.local_keys();
             if !local.is_empty() {
                 ui.add_space(8.0);
                 ui.label(bold("Local mods").color(theme::MUTED));
-                for folder in local { self.local_card(ui, &folder); }
+                for key in local { self.local_card(ui, &key); }
             }
         });
         if pending > 0 {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(bold(format!("{pending} change{} chosen", if pending == 1 { "" } else { "s" })));
-                if primary(ui, "Review and apply").clicked() {
-                    let fixed = self.pending.clone();
-                    self.propose(fixed, "Apply your changes");
-                }
-                if ui.button("Discard").clicked() { self.pending.clear(); self.pending_tracks.clear() }
+                if primary(ui, "Review and apply").clicked() { self.apply_choices() }
+                if ui.button("Discard").clicked() { self.pending.clear() }
             });
+        }
+    }
+
+    /// The local builds of a mod in the library, newest first (user 22.11: by the dates in their names,
+    /// like nightlies).
+    fn builds(&self, key: &str) -> Vec<String> {
+        self.library.iter().filter(|e| e.key == key && resolve::dev(&e.version)).rev().map(|e| e.version.clone()).collect()
+    }
+
+    /// A mod's version choice (its source's versions when a source has it, and its local builds), with
+    /// what is installed and whether it changed.
+    fn version_choice(&mut self, ui: &mut egui::Ui, key: &str, m: Option<&Mod>) {
+        let installed = self.installed_choice(key);
+        let chosen = self.chosen(key);
+        let builds = self.builds(key);
+        let mut selected = chosen.clone();
+        let named = |c: &Choice| if *c == installed { format!("{} (installed)", label(c)) } else { label(c) };
+        egui::ComboBox::from_id_salt(("version", key)).selected_text(label(&selected)).width(170.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut selected, Choice::None, "Not installed");
+            if let Some(m) = m {
+                if let Some(v) = resolve::track(m, "latest") {
+                    let c = Choice::Track("latest".into(), v);
+                    ui.selectable_value(&mut selected, c.clone(), label(&c)).on_hover_text("Follows new releases: updated when one comes out.");
+                }
+                if let Some(v) = resolve::track(m, "nightly").filter(|_| resolve::newest_nightly(m).is_some()) {
+                    let c = Choice::Track("nightly".into(), v);
+                    ui.selectable_value(&mut selected, c.clone(), label(&c)).on_hover_text("Follows nightly builds and releases, whichever is newer.");
+                }
+                ui.separator();
+                for v in version_list(m, self.config.show_prerelease) {
+                    let c = Choice::Version(v);
+                    ui.selectable_value(&mut selected, c.clone(), named(&c));
+                }
+            }
+            for v in &builds {
+                let c = Choice::Version(v.clone());
+                ui.selectable_value(&mut selected, c.clone(), named(&c))
+                    .on_hover_text("A local build in your library (built or copied here), not from a source.");
+            }
+        });
+        if selected != chosen { self.choose(key, selected) }
+        if installed != Choice::None { ui.label(RichText::new(format!("installed {}", label(&installed))).color(theme::MUTED)); }
+        if self.pending.contains_key(key) {
+            ui.label(RichText::new("•").size(22.0).color(theme::ORANGE)).on_hover_text("Changed, not applied yet");
         }
     }
 
     fn mod_card(&mut self, ui: &mut egui::Ui, key: &str, source: &str, m: &Mod) {
         let (_, id) = resolve::split(key);
-        let folder = m.folders.first().cloned().unwrap_or_default();
-        let local = format!("local:{folder}");
-        // What is installed and what is chosen: a version of its source, a dev build, or nothing.
-        let tracked = |track: Option<&String>, v: &String| match track {
-            Some(t) => Choice::Track(t.clone(), v.clone()),
-            None => Choice::Release(v.clone()),
-        };
-        let installed = match (self.installed.get(&local), self.installed.get(key)) {
-            (Some(v), _) => Choice::Dev(v.clone()),
-            (None, Some(v)) => tracked(self.config.tracks.get(key), v),
-            _ => Choice::None,
-        };
-        let pending_track = self.pending_tracks.get(key).cloned().unwrap_or_else(|| self.config.tracks.get(key).cloned());
-        let chosen = match (self.pending.get(&local), self.pending.get(key)) {
-            (Some(Some(v)), _) => Choice::Dev(v.clone()),
-            (_, Some(Some(v))) => tracked(pending_track.as_ref(), v),
-            (Some(None), _) | (_, Some(None)) => Choice::None,
-            _ => match (&installed, self.pending_tracks.get(key)) {
-                (Choice::Release(v) | Choice::Track(_, v), Some(t)) => tracked(t.as_ref(), v),
-                _ => installed.clone(),
-            },
-        };
-        let builds: Vec<String> = self.library.iter().filter(|e| e.key == local).map(|e| e.version.clone()).rev().collect();
+        let chosen = self.chosen(key);
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(bold(display_name(id, m)).size(17.0));
-                let (text, color, meaning) = who(m).label();
-                badge(ui, text, color, meaning);
-                for k in kinds(m) {
-                    let meaning = match k {
-                        Kind::Library => "Does nothing on its own: other mods need it and install it with them.",
-                        Kind::Gameplay => "Changes how matches play.",
-                        Kind::Maps => "Brings maps.",
-                        Kind::Creative => "For building in Creative.",
-                        Kind::Utility => "A handy helper.",
-                    };
-                    badge(ui, k.label(), if k == Kind::Library { theme::ORANGE.gamma_multiply(0.8) } else { theme::MUTED }, meaning);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut selected = chosen.clone();
-                    egui::ComboBox::from_id_salt(("version", key)).selected_text(selected.label()).width(170.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, Choice::None, "Not installed");
-                        if let Some(v) = resolve::track(m, "latest") {
-                            ui.selectable_value(&mut selected, Choice::Track("latest".into(), v), Choice::Track("latest".into(), resolve::track(m, "latest").unwrap()).label())
-                                .on_hover_text("Follows new releases: updated when one comes out.");
-                        }
-                        if let Some(v) = resolve::track(m, "nightly").filter(|_| resolve::newest_nightly(m).is_some()) {
-                            let c = Choice::Track("nightly".into(), v);
-                            ui.selectable_value(&mut selected, c.clone(), c.label())
-                                .on_hover_text("Follows nightly builds and releases, whichever is newer.");
-                        }
-                        ui.separator();
-                        for v in version_list(m, self.config.show_prerelease) {
-                            let c = Choice::Release(v);
-                            let label = if c == installed { format!("{} (installed)", c.label()) } else { c.label() };
-                            ui.selectable_value(&mut selected, c, label);
-                        }
-                        for v in &builds {
-                            let c = Choice::Dev(v.clone());
-                            let label = if c == installed { format!("{} (installed)", c.label()) } else { c.label() };
-                            ui.selectable_value(&mut selected, c, label).on_hover_text("A local build in your library, not from the source.");
-                        }
-                    });
-                    if selected != chosen {
-                        self.pending.remove(key);
-                        self.pending.remove(&local);
-                        self.pending_tracks.remove(key);
-                        let track = match &selected { Choice::Track(t, _) => Some(t.clone()), _ => None };
-                        if track.as_ref() != self.config.tracks.get(key) { self.pending_tracks.insert(key.to_string(), track); }
-                        let same_version = selected.version().is_some() && selected.version() == installed.version()
-                            || selected == installed;
-                        if !same_version {
-                            let release = selected.version().cloned();
-                            let dev = match &selected { Choice::Dev(v) => Some(v.clone()), _ => None };
-                            if self.installed.contains_key(key) || release.is_some() { self.pending.insert(key.to_string(), release); }
-                            if self.installed.contains_key(&local) || dev.is_some() { self.pending.insert(local.clone(), dev); }
-                        }
-                    }
-                    if installed != Choice::None { ui.label(RichText::new(format!("installed {}", installed.label())).color(theme::MUTED)); }
-                    if self.pending.contains_key(key) || self.pending.contains_key(&local) || self.pending_tracks.contains_key(key) {
-                        ui.label(RichText::new("●").color(theme::ORANGE)).on_hover_text("Changed, not applied yet");
-                    }
+            // (one row when the window is wide enough; else the version under the name - live 11-21 a narrow
+            // window drew them over each other)
+            let badges = |ui: &mut egui::Ui| {
+            ui.label(bold(display_name(id, m)).size(17.0));
+            let (text, color, meaning) = who(m).label();
+            badge(ui, text, color, meaning);
+            for k in kinds(m) {
+                let meaning = match k {
+                    Kind::Library => "Does nothing on its own: other mods need it and install it with them.",
+                    Kind::Gameplay => "Changes how matches play.",
+                    Kind::Maps => "Brings maps.",
+                    Kind::Creative => "For building in Creative.",
+                    Kind::Utility => "A handy helper.",
+                };
+                badge(ui, k.label(), if k == Kind::Library { theme::ORANGE.gamma_multiply(0.8) } else { theme::MUTED }, meaning);
+            }
+            };
+            if ui.available_width() >= 820.0 {
+                ui.horizontal(|ui| {
+                    badges(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.version_choice(ui, key, Some(m)));
                 });
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| badges(ui));
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.version_choice(ui, key, Some(m)));
+                });
+            }
             if !m.description.is_empty() { ui.label(RichText::new(&m.description).color(theme::MUTED)); }
             ui.collapsing(RichText::new("Details").small(), |ui| {
                 ui.label(format!("Source: {source}"));
@@ -428,36 +404,16 @@ impl App {
         ui.add_space(6.0);
     }
 
-    // A local mod: in the game or not, as any mod (user 11-21: it could not be taken out). Taken out, it stays in the
-    // library - every local mod in the game is kept there as it is (read_installed) - and can be put back from there.
-    fn local_card(&mut self, ui: &mut egui::Ui, folder: &str) {
-        let local = format!("local:{folder}");
-        let installed = self.installed.get(&local).cloned();
-        let chosen = match self.pending.get(&local) { Some(v) => v.clone(), None => installed.clone() };
-        // (newest first, each with how long ago it came into the library - user 11-21: in the order of their hashes,
-        // which say nothing)
-        let mut entries: Vec<&crate::registry::Entry> = self.library.iter().filter(|e| e.key == local).collect();
-        entries.sort_by(|a, b| b.added.cmp(&a.added));
-        let builds: Vec<(String, String)> = entries.iter().map(|e| (e.version.clone(), ago(e.added))).collect();
+    // A local mod (no source has it): in the game or not, as any mod (user 11-21: it could not be taken out).
+    // Taken out, it stays in the library - every local mod in the game is kept there as it is (read_installed) -
+    // and can be put back from there.
+    fn local_card(&mut self, ui: &mut egui::Ui, key: &str) {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(bold(folder));
-                badge(ui, "Local", theme::MUTED, "Not from a source: built or copied here. The launcher does not update it; taken out of the game it stays in the library.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut selected = chosen.clone();
-                    let label = |v: &Option<String>| v.clone().unwrap_or_else(|| "Not installed".into());
-                    egui::ComboBox::from_id_salt(("local", folder)).selected_text(label(&selected)).width(170.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, None, "Not installed");
-                        for (v, when) in &builds {
-                            let text = format!("{v} · {when}{}", if installed.as_ref() == Some(v) { " (installed)" } else { "" });
-                            ui.selectable_value(&mut selected, Some(v.clone()), text);
-                        }
-                    });
-                    if selected != chosen {
-                        if selected == installed { self.pending.remove(&local); } else { self.pending.insert(local.clone(), selected); }
-                    }
-                });
+                ui.label(bold(resolve::split(key).1));
+                badge(ui, "Local", theme::MUTED, "Not from a source you have: built or copied here. The launcher does not update it; taken out of the game it stays in the library.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.version_choice(ui, key, None));
             });
         });
         ui.add_space(6.0);
@@ -467,7 +423,7 @@ impl App {
         ui.heading("Library");
         ui.label(RichText::new("Every version of every mod: downloaded ones and your local builds. Presets use only these; the game holds a copy of one set.").color(theme::MUTED));
         let entries = self.registry();
-        let users = crate::registry::users(&self.config.presets);
+        let users = crate::registry::users(&self.config.presets, |k, v| self.preset_version(k, v));
         let total: u64 = entries.iter().map(|e| e.bytes).sum();
         let unused: Vec<crate::registry::Entry> = entries.iter()
             .filter(|e| !users.contains_key(&(e.key.clone(), e.version.clone())) && self.installed.get(&e.key) != Some(&e.version))
@@ -492,8 +448,7 @@ impl App {
             let indexes = self.ready_indexes();
             let catalog = Catalog { indexes: &indexes };
             for e in &entries {
-                let (key, m) = mod_of(&catalog, &e.key);
-                let id = m.map(|m| display_name(resolve::split(&key).1, m)).unwrap_or_else(|| resolve::split(&e.key).1.to_string());
+                let id = name_of(&catalog, &e.key);
                 let id = id.as_str();
                 let used = users.get(&(e.key.clone(), e.version.clone())).cloned().unwrap_or_default();
                 let installed = self.installed.get(&e.key) == Some(&e.version);
@@ -502,7 +457,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(bold(id));
                         ui.label(RichText::new(&e.version).color(theme::TEAL));
-                        if e.key.starts_with("local:") { badge(ui, "Local build", theme::MUTED, "Built or copied into the game, not downloaded: kept here as it was."); }
+                        if resolve::dev(&e.version) { badge(ui, "Local build", theme::MUTED, "Built or copied into the game, not downloaded: kept here as it was."); }
                         if installed { badge(ui, "Installed", theme::GREEN, "The game has this version now."); }
                         ui.label(RichText::new(format!("{:.1} MB", e.bytes as f64 / 1e6)).small().color(theme::MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -567,10 +522,19 @@ impl App {
                     if !preset.settings.is_empty() {
                         ui.label(RichText::new(format!("With the settings of {} mods", preset.settings.len())).small().color(theme::MUTED));
                     }
-                    let lost: Vec<String> = preset.mods.iter().filter(|(k, v)| !self.available(k, v))
-                        .map(|(k, v)| format!("{} {v}", resolve::split(k).1)).collect();
-                    if !lost.is_empty() {
-                        ui.label(RichText::new(format!("Cannot be put together: {} (deleted and no source has it)", lost.join(", "))).small().color(theme::RED));
+                    // (why each is missing: its source is not added, not read, or it is gone from it - user 11-21:
+                    // "deleted" was said of mods whose private source was simply not added)
+                    let mut lost: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for (k, v) in preset.mods.iter().filter(|(k, v)| !self.available(k, v)) {
+                        let source = resolve::split(k).0;
+                        let why = if source == "local" || resolve::dev(v) { "local builds no longer in your library".to_string() }
+                            else if !self.config.sources.iter().any(|s| s.name == source) { format!("the source {source} is not added (Sources page)") }
+                            else if !matches!(self.indexes.get(source), Some(Ok(_))) { format!("the source {source} is not read") }
+                            else { format!("gone from {source} and not in your library") };
+                        lost.entry(why).or_default().push(format!("{} {v}", resolve::split(k).1));
+                    }
+                    for (why, mods) in &lost {
+                        ui.label(RichText::new(format!("Cannot be put together: {} - {why}", mods.join(", "))).small().color(theme::RED));
                     }
                 });
                 ui.add_space(6.0);
@@ -696,27 +660,31 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        // (a long list scrolls within the window's height - user 11-21: a preset's changes ran off the screen)
+        let room = (ctx.content_rect().height() - 300.0).max(120.0);
         if let Some(proposal) = &self.proposal {
             let indexes = self.ready_indexes();
             let catalog = Catalog { indexes: &indexes };
             let mut answer = None;
             egui::Modal::new(egui::Id::new("proposal")).show(ctx, |ui| {
                 ui.set_width(520.0);
-                ui.heading(&proposal.title);
+                ui.heading(&proposal.request.title);
                 ui.add_space(6.0);
-                egui::Grid::new("changes").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
-                    for row in change_rows(&catalog, &proposal.changes) {
-                        ui.label(bold(row.name));
-                        ui.label(RichText::new(row.text).color(theme::TEAL));
-                        ui.label(RichText::new(row.why).small().color(theme::MUTED));
-                        ui.end_row();
-                    }
+                egui::ScrollArea::vertical().id_salt("changes-scroll").max_height(room).show(ui, |ui| {
+                    egui::Grid::new("changes").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
+                        for row in change_rows(&catalog, &proposal.changes) {
+                            ui.label(bold(row.name));
+                            ui.label(RichText::new(row.text).color(theme::TEAL));
+                            ui.label(RichText::new(row.why).small().color(theme::MUTED));
+                            ui.end_row();
+                        }
+                    });
                 });
                 // What is new in the versions it installs (their release notes).
                 let notes: Vec<(String, String)> = proposal.changes.iter().filter_map(|c| {
                     let to = c.to.clone()?;
                     let text = self.notes.get(&(c.key.clone(), to.clone()))?.clone()?;
-                    (!text.is_empty()).then(|| (format!("{} {to}", mod_of(&catalog, &c.key).1.map(|m| display_name(resolve::split(&c.key).1, m)).unwrap_or_else(|| resolve::split(&c.key).1.to_string())), text))
+                    (!text.is_empty()).then(|| (format!("{} {to}", name_of(&catalog, &c.key)), text))
                 }).collect();
                 if !notes.is_empty() {
                     ui.add_space(6.0);
@@ -743,14 +711,14 @@ impl App {
             }
         }
         if let Some(entry) = self.deleting.clone() {
-            let users = crate::registry::users(&self.config.presets).get(&(entry.key.clone(), entry.version.clone())).cloned().unwrap_or_default();
-            let refetch = !entry.key.starts_with("local:") && self.in_source(&entry.key, &entry.version);
+            let users = crate::registry::users(&self.config.presets, |k, v| self.preset_version(k, v)).get(&(entry.key.clone(), entry.version.clone())).cloned().unwrap_or_default();
+            let refetch = self.in_source(&entry.key, &entry.version);
             let mut answer = None;
             egui::Modal::new(egui::Id::new("delete-version")).show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.heading(format!("Delete {} {}?", resolve::split(&entry.key).1, entry.version));
-                if entry.key.starts_with("local:") {
-                    ui.label(RichText::new("A dev build: it cannot be downloaded again.").color(theme::ORANGE));
+                if resolve::dev(&entry.version) {
+                    ui.label(RichText::new("A local build: it cannot be downloaded again.").color(theme::ORANGE));
                 }
                 if users.is_empty() {
                     ui.label("No preset uses it.");
@@ -773,7 +741,7 @@ impl App {
         }
         if let Some(entries) = self.deleting_many.clone() {
             let lost: Vec<String> = entries.iter().filter(|e| !self.in_source(&e.key, &e.version))
-                .map(|e| format!("{} {}{}", resolve::split(&e.key).1, e.version, if e.key.starts_with("local:") { " (dev build)" } else { "" }))
+                .map(|e| format!("{} {}{}", resolve::split(&e.key).1, e.version, if resolve::dev(&e.version) { " (local build)" } else { "" }))
                 .collect();
             let mut answer = None;
             egui::Modal::new(egui::Id::new("delete-many")).show(ctx, |ui| {
@@ -840,7 +808,8 @@ impl App {
                 None => {}
             }
         }
-        if let Some((sources, _, title)) = self.missing_sources.clone() {
+        if let Some((sources, request)) = self.missing_sources.clone() {
+            let title = request.title;
             let mut answer = None;
             egui::Modal::new(egui::Id::new("missing-sources")).show(ctx, |ui| {
                 ui.set_width(520.0);
@@ -865,9 +834,11 @@ impl App {
             egui::Modal::new(egui::Id::new("problems")).show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.heading("These versions do not work together");
-                for p in problems {
-                    ui.label(format!("{}: {}", resolve::split(&p.key).1, p.text));
-                }
+                egui::ScrollArea::vertical().id_salt("problems-scroll").max_height(room).show(ui, |ui| {
+                    for p in problems {
+                        ui.label(format!("{}: {}", resolve::split(&p.key).1, p.text));
+                    }
+                });
                 ui.add_space(8.0);
                 if ui.button("Back").clicked() { close = true }
             });
@@ -878,56 +849,21 @@ impl App {
 
 struct ChangeRow { name: String, text: String, why: String }
 
-/// The mod a key names, for people: a dev build ("local:<folder>") is its folder's mod.
-fn mod_of<'a>(catalog: &Catalog<'a>, key: &str) -> (String, Option<&'a Mod>) {
-    if let Some(folder) = key.strip_prefix("local:") {
-        for (source, index) in catalog.indexes {
-            for (id, m) in &index.mods {
-                if m.folders.first().map(String::as_str) == Some(folder) { return (format!("{source}:{id}"), Some(m)) }
-            }
-        }
-        return (key.to_string(), None);
-    }
-    (key.to_string(), catalog.get(key))
+/// A mod's name for people: its source's, else its id (a local mod's folder).
+fn name_of(catalog: &Catalog, key: &str) -> String {
+    let id = resolve::split(key).1;
+    catalog.get(key).map(|m| display_name(id, m)).unwrap_or_else(|| id.to_string())
 }
 
-/// The proposal's changes, one row per mod: a dev build and its source's version are one mod.
+/// The proposal's changes, one row per mod.
 fn change_rows(catalog: &Catalog, changes: &[resolve::Change]) -> Vec<ChangeRow> {
-    let mut rows: BTreeMap<String, (Option<String>, Option<String>, String, String)> = BTreeMap::new();
-    for c in changes {
-        let (key, m) = mod_of(catalog, &c.key);
-        let dev = c.key.starts_with("local:");
-        let name = m.map(|m| display_name(resolve::split(&key).1, m)).unwrap_or_else(|| resolve::split(&c.key).1.to_string());
-        let label = |v: &String| if dev { format!("dev {v}") } else { v.clone() };
-        let row = rows.entry(key).or_insert((None, None, name, String::new()));
-        if let Some(v) = &c.from { row.0 = Some(label(v)) }
-        if let Some(v) = &c.to { row.1 = Some(label(v)) }
-        if row.3.is_empty() { row.3 = c.why.clone() }
-    }
-    rows.into_values().map(|(from, to, name, why)| {
-        let text = match (from, to) {
+    changes.iter().map(|c| {
+        let text = match (&c.from, &c.to) {
             (None, Some(to)) => format!("install {to}"),
             (Some(from), None) => format!("remove {from}"),
-            (Some(from), Some(to)) => format!("{from} → {to}"),
+            (Some(from), Some(to)) => format!("{from}  »  {to}"),
             (None, None) => String::new(),
         };
-        ChangeRow { name, text, why }
+        ChangeRow { name: name_of(catalog, &c.key), text, why: c.why.clone() }
     }).collect()
-}
-
-/// (for the window's title and tests)
-#[allow(dead_code)]
-pub fn summary(set: &BTreeMap<String, String>) -> String {
-    set.iter().map(|(k, v)| format!("{} {v}", resolve::split(k).1)).collect::<Vec<_>>().join(", ")
-}
-
-/// How long ago a time was, for people: "just now", "5 min ago", "3 h ago", "2 days ago".
-fn ago(time: std::time::SystemTime) -> String {
-    let secs = std::time::SystemTime::now().duration_since(time).map(|d| d.as_secs()).unwrap_or(0);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86400),
-    }
 }

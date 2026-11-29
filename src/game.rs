@@ -164,6 +164,7 @@ fn quiet(program: &str) -> Command {
     command
 }
 
+/// Does the game run? (Asked off the window's thread: app.rs watches it.)
 pub fn running() -> bool {
     if cfg!(windows) {
         // (CSV: the table form cuts image names at 25 characters, and the game's is longer - live VM2 11-21
@@ -171,21 +172,42 @@ pub fn running() -> bool {
         quiet("tasklist").args(["/FI", &format!("IMAGENAME eq {EXE}"), "/FO", "CSV", "/NH"]).output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(EXE)).unwrap_or(false)
     } else {
-        Command::new("pgrep").args(["-f", EXE]).output().map(|o| o.status.success()).unwrap_or(false)
+        !game_processes().is_empty()
     }
 }
 
-/// Closes the game: politely first, then for good if it is still there after a few seconds.
+/// The game's processes (Linux, under Wine): those whose program - the first word of the command line,
+/// a path in Wine's or the system's form - is the game's exe; never a process that only names it (a
+/// search, a log reader).
+fn game_processes() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries.flatten().filter_map(|entry| {
+        let pid = entry.file_name().to_string_lossy().into_owned();
+        if !pid.bytes().all(|b| b.is_ascii_digit()) { return None }
+        let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+        program_is_game(&cmdline).then_some(pid)
+    }).collect()
+}
+
+fn program_is_game(cmdline: &[u8]) -> bool {
+    let program = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+    program.rsplit(['/', '\\']).next().is_some_and(|name| name.eq_ignore_ascii_case(EXE))
+}
+
+/// Closes the game: politely first, then for good if it is still there after a few seconds (a job:
+/// it may take that long).
 pub fn close() {
-    let polite = if cfg!(windows) { quiet("taskkill").args(["/IM", EXE]).status() }
-        else { Command::new("pkill").args(["-f", EXE]).status() };
-    let _ = polite;
+    let stop = |force: bool| if cfg!(windows) {
+        let _ = quiet("taskkill").args(if force { vec!["/F", "/IM", EXE] } else { vec!["/IM", EXE] }).status();
+    } else {
+        for pid in game_processes() { let _ = Command::new("kill").args(if force { vec!["-9", pid.as_str()] } else { vec![pid.as_str()] }).status(); }
+    };
+    stop(false);
     for _ in 0..20 {
         if !running() { return }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    let _ = if cfg!(windows) { quiet("taskkill").args(["/F", "/IM", EXE]).status() }
-        else { Command::new("pkill").args(["-9", "-f", EXE]).status() };
+    stop(true);
 }
 
 /// Linux: the Wine prefix the game runs in (Steam's Proton prefix) and whether it loads the
@@ -237,4 +259,16 @@ pub fn saved_root(install: &Install) -> Option<PathBuf> {
         prefix.join("drive_c").join("users").join(user).join("AppData").join("Local")
     };
     Some(local.join("WitchIt").join("Saved").join("WitchItRuntime"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_game_is_its_program_not_a_mention() {
+        // (review 22.11: pgrep -f matched any command line naming the exe)
+        assert!(super::program_is_game(b"Z:\\steam\\WitchIt\\Binaries\\Win64\\PropWitchHuntModule-Win64-Shipping.exe\0-dx11\0"));
+        assert!(super::program_is_game(b"/games/WitchIt/Binaries/Win64/PropWitchHuntModule-Win64-Shipping.exe"));
+        assert!(!super::program_is_game(b"grep\0PropWitchHuntModule-Win64-Shipping.exe\0"));
+        assert!(!super::program_is_game(b"tail\0-f\0/games/WitchIt/Binaries/Win64/PropWitchHuntModule-Win64-Shipping.exe.log\0"));
+    }
 }

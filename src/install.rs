@@ -26,6 +26,9 @@ const ZIP_CAP: u64 = 1024 * 1024 * 1024;
 /// One mod of a wanted set.
 #[derive(Clone, Debug)]
 pub struct Wanted {
+    /// The mod ("owner/repo:id", or "local:<folder>").
+    pub key: String,
+    /// Where its files come from: its source, or "local" (a local build in the library).
     pub source: String,
     pub id: String,
     pub version: String,
@@ -33,23 +36,21 @@ pub struct Wanted {
     pub folders: Vec<String>,
 }
 
-impl Wanted {
-    pub fn key(&self) -> String { format!("{}:{}", self.source, self.id) }
-}
-
-/// The wanted set for chosen versions (key -> version), from the sources' indexes.
+/// The wanted set for chosen versions (key -> version): a local build from the library, any other
+/// version from its source's index.
 pub fn wanted(game: &Game, indexes: &BTreeMap<String, Index>, chosen: &BTreeMap<String, String>) -> Result<Vec<Wanted>, String> {
     chosen.iter().map(|(key, version)| {
         let (source, id) = crate::resolve::split(key);
-        if source == "local" {
+        if crate::resolve::dev(version) {
             let path = crate::registry::path(game, key, version);
-            let sha256 = file_sha256(&path).ok_or(format!("{id} {version}: the local build is not in the registry"))?;
-            return Ok(Wanted { source: "local".into(), id: id.into(), version: version.clone(), sha256, folders: vec![id.to_string()] });
+            let sha256 = file_sha256(&path).ok_or(format!("{id} {version}: the local build is not in the library"))?;
+            let folders = crate::registry::folders_of(&path)?;
+            return Ok(Wanted { key: key.clone(), source: "local".into(), id: id.into(), version: version.clone(), sha256, folders });
         }
         let m = indexes.get(source).and_then(|i| i.mods.get(id)).ok_or(format!("{key}: not in its source"))?;
         let v = m.versions.get(version).ok_or(format!("{key}: no version {version}"))?;
         let folders = if v.folders.is_empty() { m.folders.clone() } else { v.folders.clone() };
-        Ok(Wanted { source: source.into(), id: id.into(), version: version.clone(), sha256: v.sha256.clone(), folders })
+        Ok(Wanted { key: key.clone(), source: source.into(), id: id.into(), version: version.clone(), sha256: v.sha256.clone(), folders })
     }).collect()
 }
 
@@ -64,7 +65,7 @@ impl Game {
     /// The game's updater folder: its record of what is installed, its downloads not yet applied.
     pub fn home(&self) -> PathBuf { self.root.join("ue4ss").join(".witchit-updater") }
     pub fn ledger_path(&self) -> PathBuf { self.home().join("installed-mods.json") }
-    fn cache(&self, w: &Wanted) -> PathBuf { crate::registry::path(self, &w.key(), &w.version) }
+    fn cache(&self, w: &Wanted) -> PathBuf { crate::registry::path(self, &w.key, &w.version) }
     pub fn ledger(&self) -> Value {
         std::fs::read_to_string(self.ledger_path()).ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -85,6 +86,20 @@ pub fn file_sha256(path: &Path) -> Option<String> {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
+
+/// A hash of named files (a local build's content: registry::build).
+#[derive(Default)]
+pub struct Hasher(Sha256);
+
+impl Hasher {
+    pub fn add(&mut self, name: &str, bytes: &[u8]) {
+        self.0.update(name.as_bytes());
+        self.0.update([0]);
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+    pub fn hex(self) -> String { hex(&self.0.finalize()) }
+}
 
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
@@ -209,23 +224,18 @@ fn drop_file(root: &Path, path: &str) {
     }
 }
 
-/// Record a local mod folder as installed from the registry ("local:<folder>" at `version`).
-pub fn record_local(game: &Game, folder: &str, version: &str) -> Result<(), String> {
-    let dir = game.root.join("ue4ss").join("Mods").join(folder);
-    let mut files = Vec::new();
-    list_files(&game.root, &dir, &mut files);
+/// Record a local build in the game as installed: its mod at its version, its files "local" (the
+/// record of an earlier build of its folder goes, whatever mod it named).
+pub fn record_local(game: &Game, build: &crate::registry::Build) -> Result<(), String> {
     let mut ledger = game.ledger();
-    ledger["mods"][format!("local:{folder}")] = json!({"source": "local", "id": folder, "version": version, "files": files});
-    write_atomic(&game.ledger_path(), serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?.as_bytes())
-}
-
-fn list_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() { list_files(root, &path, out); continue }
-        if let Ok(rel) = path.strip_prefix(root) { out.push(rel.to_string_lossy().replace('\\', "/")) }
+    let manifests: BTreeSet<String> = build.files.keys().filter(|f| f.ends_with("/manifest.lua")).map(|f| f.to_ascii_lowercase()).collect();
+    if let Some(mods) = ledger["mods"].as_object_mut() {
+        mods.retain(|_, record| record["source"] != "local" || !record["files"].as_array().into_iter().flatten()
+            .filter_map(|f| f.as_str()).any(|f| manifests.contains(&f.to_ascii_lowercase())));
     }
+    let (_, id) = crate::resolve::split(&build.key);
+    ledger["mods"][&build.key] = json!({"source": "local", "id": id, "version": build.version, "files": build.files.keys().collect::<Vec<_>>()});
+    write_atomic(&game.ledger_path(), serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?.as_bytes())
 }
 
 /// Make the installed set equal to `wanted` (every archive already fetched): new versions in,
@@ -245,18 +255,18 @@ pub fn apply(game: &Game, wanted: &[Wanted], progress: &dyn Progress) -> Result<
     let mut ledger = game.ledger();
     if let Some(m) = ledger.as_object_mut() { m.remove("origin"); }
     let installed = ledger["mods"].as_object().cloned().unwrap_or_default();
-    let wanted_keys: BTreeSet<String> = wanted.iter().map(Wanted::key).collect();
+    let wanted_keys: BTreeSet<&String> = wanted.iter().map(|w| &w.key).collect();
     // Every archive is read and checked before any file changes.
     let mut staged = Vec::new();
     for w in wanted {
-        if installed.get(&w.key()).and_then(|m| m["version"].as_str()) == Some(w.version.as_str()) { continue }
+        if installed.get(&w.key).and_then(|m| m["version"].as_str()) == Some(w.version.as_str()) { continue }
         staged.push((w, unpack(&game.cache(w), w)?));
     }
     // Files any wanted mod writes stay even when another mod drops them (a folder changing owner).
     let mut kept: BTreeSet<String> = BTreeSet::new();
     for (_, files) in &staged { kept.extend(files.iter().map(|(n, _)| n.to_ascii_lowercase())) }
     for (key, record) in &installed {
-        if wanted_keys.contains(key) && !staged.iter().any(|(w, _)| &w.key() == key) {
+        if wanted_keys.contains(key) && !staged.iter().any(|(w, _)| &w.key == key) {
             kept.extend(record["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(str::to_ascii_lowercase));
         }
     }
@@ -267,13 +277,13 @@ pub fn apply(game: &Game, wanted: &[Wanted], progress: &dyn Progress) -> Result<
             if seed(name) && root.join(name).exists() { continue }
             write_atomic(&placed(root, name), bytes)?;
         }
-        if let Some(old) = installed.get(&w.key()) {
+        if let Some(old) = installed.get(&w.key) {
             for f in old["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
                 if !fresh.contains(&f.to_ascii_lowercase()) && !seed(f) && !kept.contains(&f.to_ascii_lowercase()) { drop_file(root, f) }
             }
         }
         let names: Vec<&String> = files.iter().map(|(n, _)| n).collect();
-        ledger["mods"][w.key()] = json!({"source": w.source, "id": w.id, "version": w.version, "files": names});
+        ledger["mods"][&w.key] = json!({"source": w.source, "id": w.id, "version": w.version, "files": names});
     }
     for (key, record) in &installed {
         if wanted_keys.contains(key) { continue }
@@ -303,6 +313,11 @@ mod tests {
         }
         zip.finish().unwrap();
         out.into_inner()
+    }
+
+    fn of(source: &str, id: &str, version: &str, folders: &[&str]) -> Wanted {
+        Wanted { key: format!("{source}:{id}"), source: source.into(), id: id.into(), version: version.into(), sha256: String::new(),
+            folders: folders.iter().map(|f| f.to_string()).collect() }
     }
 
     fn put(game: &Game, w: &mut Wanted, files: &[(&str, &str)]) {
@@ -344,7 +359,7 @@ mod tests {
         std::fs::create_dir_all(game.home()).unwrap();
         std::fs::write(game.ledger_path(), r#"{"mods":{}}"#).unwrap();
         std::fs::write(dir.join(crate::game::LOADER_ASIDE), "old").unwrap();
-        let mut core = Wanted { source: "me/mods".into(), id: "core".into(), version: "1.0.0".into(), sha256: String::new(), folders: vec![] };
+        let mut core = of("me/mods", "core", "1.0.0", &[]);
         put(&game, &mut core, &[("dwmapi.dll", "new")]);
         apply(&game, &[core], &Quiet).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(crate::game::LOADER_ASIDE)).unwrap(), "new", "set aside: the new loader stays aside");
@@ -360,7 +375,7 @@ mod tests {
         std::fs::create_dir_all(game.home().join("stage/x")).unwrap();
         std::fs::write(game.home().join("finish.json"), "{}").unwrap();
         std::fs::write(game.ledger_path(), r#"{"mods":{},"origin":{"host":"Bob","at":5}}"#).unwrap();
-        let mut a1 = Wanted { source: "me/mods".into(), id: "a".into(), version: "1.0.0".into(), sha256: String::new(), folders: vec!["A".into()] };
+        let mut a1 = of("me/mods", "a", "1.0.0", &["A"]);
         put(&game, &mut a1, &[("ue4ss/Mods/A/manifest.lua", "return {enabled=true}")]);
         apply(&game, &[a1], &Quiet).unwrap();
         assert!(!game.home().join("finish.json").exists() && !game.home().join("stage").exists(), "the game's waiting update is dropped");
@@ -371,11 +386,48 @@ mod tests {
     }
 
     #[test]
+    fn a_local_build_and_its_sources_version_are_one_mod() {
+        // (live 11-21: a Core copied in by hand gives way to Core from the source; review 22.11 A2: installing a
+        // build again recorded it as a new version)
+        let dir = std::env::temp_dir().join(format!("witchit-plus-byhand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = Game { root: dir.clone(), library: dir.join("library") };
+        for (f, body) in [("ue4ss/Mods/Core/manifest.lua", "return {version='0.3.2',mod='core',source='me/core',folders={'Core','WitchItRuntime'}}"),
+                          ("ue4ss/Mods/Core/gone.lua", "old"), ("ue4ss/Mods/WitchItRuntime/r.lua", "old"), ("dwmapi.dll", "old loader")] {
+            write_atomic(&dir.join(f), body.as_bytes()).unwrap()
+        }
+        std::fs::create_dir_all(game.home()).unwrap();
+        let build = crate::registry::build(&game, &dir.join("ue4ss/Mods/Core")).unwrap();
+        crate::registry::keep(&game, &build).unwrap();
+        record_local(&game, &build).unwrap();
+        assert_eq!(game.ledger()["mods"]["me/core:core"]["version"], build.version.as_str(), "recorded as a version of its mod");
+        // Its source's version takes its place: the build's files go, the new ones come.
+        let mut core = of("me/core", "core", "0.5.0", &["Core", "WitchItRuntime"]);
+        put(&game, &mut core, &[("ue4ss/Mods/Core/manifest.lua", "return {version='0.5.0',mod='core',source='me/core'}"), ("ue4ss/Mods/WitchItRuntime/r.lua", "new"), ("dwmapi.dll", "loader")]);
+        apply(&game, &[core], &Quiet).unwrap();
+        assert!(!dir.join("ue4ss/Mods/Core/gone.lua").exists(), "the old build's other files go");
+        let ledger = game.ledger();
+        assert_eq!(ledger["mods"].as_object().unwrap().len(), 1);
+        assert!(ledger["mods"]["me/core:core"]["version"] == "0.5.0" && ledger["mods"]["me/core:core"]["source"] == "me/core");
+        // The build back from the library: all it had - the loader too - and the same version as before.
+        let chosen = [("me/core:core".to_string(), build.version.clone())].into_iter().collect();
+        let wanted = wanted(&game, &BTreeMap::new(), &chosen).unwrap();
+        assert_eq!(wanted[0].folders, vec!["Core", "WitchItRuntime"]);
+        apply(&game, &wanted, &Quiet).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("dwmapi.dll")).unwrap(), "old loader");
+        assert_eq!(std::fs::read_to_string(dir.join("ue4ss/Mods/WitchItRuntime/r.lua")).unwrap(), "old");
+        let ledger = game.ledger();
+        assert!(ledger["mods"]["me/core:core"]["version"] == build.version.as_str() && ledger["mods"]["me/core:core"]["source"] == "local");
+        assert_eq!(crate::registry::build(&game, &dir.join("ue4ss/Mods/Core")).unwrap().version, build.version, "installed anew, the same version");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn installs_updates_and_removes() {
         let dir = std::env::temp_dir().join(format!("witchit-plus-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let game = Game { root: dir.clone(), library: dir.join("library") };
-        let mut a1 = Wanted { source: "me/mods".into(), id: "a".into(), version: "1.0.0".into(), sha256: String::new(), folders: vec!["A".into()] };
+        let mut a1 = of("me/mods", "a", "1.0.0", &["A"]);
         put(&game, &mut a1, &[("ue4ss/Mods/A/manifest.lua", "return {enabled=true}"), ("ue4ss/Mods/A/old.lua", "1"), ("ue4ss/Mods/A/a.ini", "x=1")]);
         apply(&game, &[a1.clone()], &Quiet).unwrap();
         assert!(dir.join("ue4ss/Mods/A/old.lua").exists());
@@ -393,7 +445,7 @@ mod tests {
         assert!(dir.join("ue4ss/Mods/A/a.ini").exists());
         assert!(game.ledger()["mods"].as_object().unwrap().is_empty());
         // An archive writing outside its folders is refused before anything changes.
-        let mut bad = Wanted { id: "b".into(), folders: vec!["B".into()], ..a1.clone() };
+        let mut bad = of("me/mods", "b", "1.0.0", &["B"]);
         put(&game, &mut bad, &[("ue4ss/Mods/Core/package.lua", "x")]);
         assert!(apply(&game, &[bad], &Quiet).is_err());
         assert!(!dir.join("ue4ss/Mods/Core").exists());

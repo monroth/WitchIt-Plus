@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 pub const BASE_SOURCE: &str = "monroth/WitchIt-Core";
 /// The Witch It+ mods: a source from the start.
 pub const MODPACK_SOURCE: &str = "monroth/WitchIt-Modpack";
+/// Anium's mods (Creative Tools, Imposturous, Switch links): a source from the start too; its owner may keep it private.
+pub const ANIUM_SOURCE: &str = "Anium58/Witchit-modpack";
 
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Version {
@@ -112,13 +114,34 @@ pub fn release_notes(source: &str, tag: &str, token: Option<&str>) -> Result<Str
     Ok(value["body"].as_str().unwrap_or("").trim().to_string())
 }
 
+/// What follows `key=` in a manifest.lua (the key as a whole word: `mod=` is not `mode=`'s end).
+fn manifest_value<'t>(text: &'t str, key: &str) -> Option<&'t str> {
+    let pattern = format!("{key}=");
+    text.match_indices(&pattern)
+        .find(|(at, _)| text[..*at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_'))
+        .map(|(at, _)| &text[at + pattern.len()..])
+}
+
+/// The strings of a manifest.lua's list field (`needs={'A','B'}`).
+pub fn manifest_list(text: &str, key: &str) -> Vec<String> {
+    let Some(list) = manifest_value(text, key).and_then(|r| r.strip_prefix('{')).and_then(|r| r.split_once('}')).map(|(l, _)| l) else { return Vec::new() };
+    list.split(',').map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string()).filter(|s| !s.is_empty()).collect()
+}
+
 /// A plain string field of a manifest.lua (`key='value'`).
 pub fn manifest_field(text: &str, key: &str) -> Option<String> {
-    let at = text.find(&format!("{key}="))? + key.len() + 1;
-    let rest = &text[at..];
+    let rest = manifest_value(text, key)?;
     let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
     let end = rest[1..].find(quote)?;
     Some(rest[1..1 + end].to_string())
+}
+
+/// The mod a mod folder's manifest names: "source:mod", else (no source names it) "local:<folder>".
+pub fn manifest_key(text: &str, folder: &str) -> String {
+    match (manifest_field(text, "source"), manifest_field(text, "mod")) {
+        (Some(source), Some(id)) => format!("{source}:{id}"),
+        _ => format!("local:{folder}"),
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +152,10 @@ mod tests {
         let text = "return {id='Pause',version='0.1.0',\n enabled=true}";
         assert_eq!(manifest_field(text, "version").as_deref(), Some("0.1.0"));
         assert_eq!(manifest_field(text, "id").as_deref(), Some("Pause"));
+        assert_eq!(manifest_list("return {id='A',needs={'EffectKit', \"MapKit\"},x=1}", "needs"), vec!["EffectKit", "MapKit"]);
+        assert!(manifest_list(text, "needs").is_empty());
+        assert_eq!(manifest_key("return {id='FillAPotPlus',mode='x',mod='fillapot-plus',source='me/mods'}", "FillAPotPlus"), "me/mods:fillapot-plus");
+        assert_eq!(manifest_key("return {id='AutoHost',version='0.2.0'}", "AutoHost"), "local:AutoHost");
+        assert_eq!(manifest_key("return {id='ExampleMod',mod='example-mod'}", "ExampleMod"), "local:ExampleMod", "a mod without a source is local");
     }
 }

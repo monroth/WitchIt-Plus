@@ -18,7 +18,11 @@ pub fn apply(ctx: &egui::Context) {
     fonts.font_data.insert("nunito".into(), Arc::new(FontData::from_static(include_bytes!("../assets/Nunito-Regular.ttf"))));
     fonts.font_data.insert("nunito-bold".into(), Arc::new(FontData::from_static(include_bytes!("../assets/Nunito-Bold.ttf"))));
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "nunito".into());
-    fonts.families.insert(FontFamily::Name("bold".into()), vec!["nunito-bold".into(), "nunito".into()]);
+    // (the bold face falls back to the regular one and egui's own fonts too: a sign Nunito lacks, the
+    // arrow, drew as a box - user 11-21)
+    let mut bold = vec!["nunito-bold".to_string()];
+    bold.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+    fonts.families.insert(FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();

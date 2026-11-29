@@ -53,7 +53,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            sources: [crate::mods::BASE_SOURCE, crate::mods::MODPACK_SOURCE].map(|name| Source { name: name.to_string(), token: None }).to_vec(),
+            sources: [crate::mods::BASE_SOURCE, crate::mods::MODPACK_SOURCE, crate::mods::ANIUM_SOURCE].map(|name| Source { name: name.to_string(), token: None }).to_vec(),
             game: None,
             save_host_presets: true,
             host_seen: String::new(),
@@ -80,19 +80,34 @@ pub fn dir() -> PathBuf {
 }
 
 impl Config {
-    pub fn load() -> Config {
-        let mut config: Config = std::fs::read_to_string(dir().join("config.json")).ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+    /// The settings, and what to tell when the file could not be read: it is then kept beside under
+    /// another name (its presets and tokens are not lost to the next save) and the defaults are used.
+    pub fn load(dir: &std::path::Path) -> (Config, Option<String>) {
+        let path = dir.join("config.json");
+        let read = std::fs::read_to_string(&path).map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))
+            .and_then(|text| serde_json::from_str::<Config>(&text).map_err(|e| (false, e.to_string())));
+        let (mut config, told) = match read {
+            Ok(config) => (config, None),
+            Err((true, _)) => (Config::default(), None),
+            Err((false, why)) => {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let aside = dir.join(format!("config.unreadable-{stamp}.json"));
+                let told = match std::fs::rename(&path, &aside) {
+                    Ok(()) => format!("Your settings could not be read ({why}): they are kept as {}, and the defaults are used.", aside.display()),
+                    Err(e) => format!("Your settings could not be read ({why}) nor kept aside ({e}): the defaults are used."),
+                };
+                (Config::default(), Some(told))
+            }
+        };
         // (the base is always a source)
         if !config.sources.iter().any(|s| s.name == crate::mods::BASE_SOURCE) {
             config.sources.insert(0, Source { name: crate::mods::BASE_SOURCE.to_string(), token: None });
         }
-        config
+        (config, told)
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let d = dir();
+    /// Into the launcher's folder (`dir()`; a test's own).
+    pub fn save(&self, d: &std::path::Path) -> Result<(), String> {
         std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         // (written beside and moved over: a crash never leaves half a file)
@@ -118,5 +133,27 @@ impl Config {
         }
         self.presets.push(preset);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unreadable_settings_are_kept() {
+        // (review 22.11: a file that did not parse became the defaults, and the next save wrote over its presets and tokens)
+        let dir = std::env::temp_dir().join(format!("witchit-plus-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config, told) = Config::load(&dir);
+        assert!(told.is_none() && config.presets.is_empty(), "no file: the defaults, nothing to tell");
+        let broken = r#"{"presets": [{"name": "Night", "mods": {}}], "sources": 5}"#;
+        std::fs::write(dir.join("config.json"), broken).unwrap();
+        let (config, told) = Config::load(&dir);
+        assert!(told.is_some() && config.presets.is_empty());
+        assert!(!dir.join("config.json").exists(), "the next save writes a new file");
+        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+        assert_eq!(kept, vec![broken.to_string()], "the unreadable file is kept as it was");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,10 @@
   "0.1.0": {
    "linux": "7079e912899485404ed3d625375666817898a84880d5fbbb69ef0040d2627665",
    "windows": "525a8f496d425b28f5ce6a4ab75f2f4489a3dedbc0158e1f723f737fd429ee9d"
+  },
+  "0.1.1-nightly.202611300031": {
+   "linux": "cc6714decbef999b8f580bbfdcb89f853ff63da1484e0da838cc7c7544e3ac06",
+   "windows": "bef81a1bb2b1168d19f1db54124ca6aaee8b6067aea63f804fe809a9ab0250aa"
   }
  }
 }

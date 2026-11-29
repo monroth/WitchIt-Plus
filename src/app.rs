@@ -6,43 +6,85 @@ use crate::mods::{self, Index};
 use crate::resolve::{self, Catalog, Change, Problem};
 use crate::game;
 use std::collections::BTreeMap;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
-/// The mods every Witch It+ game needs: Core, and UIKit for its screens (user 11-19).
-const BASE_MODS: [&str; 2] = ["core", "uikit"];
+/// The base of Witch It+: with it the game has Witch It+ (the libraries come with the mods that need them).
+const BASE_MOD: &str = "core";
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum Page { Home, Mods, Presets, Versions, Sources, Settings }
 
+/// A mod's state, installed or chosen: not installed, a version (a local build too), or a track
+/// ("latest" or "nightly") and the version it means.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Choice { None, Version(String), Track(String, String) }
 
-/// A set of versions waiting for the player's yes.
-pub struct Proposal {
+impl Choice {
+    /// The version it installs.
+    pub fn version(&self) -> Option<&String> {
+        match self { Choice::Version(v) | Choice::Track(_, v) => Some(v), Choice::None => None }
+    }
+    pub fn track(&self) -> Option<&String> {
+        match self { Choice::Track(t, _) => Some(t), _ => None }
+    }
+}
+
+/// What the player asked for: the versions they chose, the tracks those mods follow from then on and
+/// a preset's settings. It takes effect whole once its set is in the game - or not at all (Cancel).
+#[derive(Clone, Default)]
+pub struct Request {
     pub title: String,
+    /// key -> version, or None to remove.
+    pub fixed: BTreeMap<String, Option<String>>,
+    /// key -> the track it follows, or None (it stays on its version).
+    pub tracks: BTreeMap<String, Option<String>>,
+    pub settings: BTreeMap<String, String>,
+}
+
+/// A set of versions waiting for the player's yes, and the request it answers.
+pub struct Proposal {
+    pub request: Request,
     pub set: BTreeMap<String, String>,
     pub changes: Vec<Change>,
 }
 
+/// How a background job ended.
+pub enum Outcome {
+    /// A proposal's set is in the game: its request takes effect.
+    Installed(Request),
+    /// The game's files changed otherwise (a repair, removing every mod).
+    Changed(String),
+    /// Done, nothing in the game changed.
+    Told(String),
+}
+
 pub enum Job {
     Step(String),
-    Done(Result<String, String>),
+    Done(Result<Outcome, String>),
 }
 
 /// Preset entries that follow a track instead of naming a version.
 pub const TRACKS: [&str; 2] = ["latest", "nightly"];
 
+/// What the watcher (a thread of its own) sees: whether the game runs, and where the game's record
+/// says its set came from ("host@time": the game's updater installed a host's set).
+#[derive(Clone, PartialEq)]
+struct Seen { running: bool, origin: Option<String> }
+
 pub struct App {
     pub config: Config,
+    /// The launcher's folder: its settings and the library.
+    home: PathBuf,
     pub installs: Vec<game::Install>,
     pub chosen: usize,
     pub indexes: BTreeMap<String, Result<Index, String>>,
     loading: Option<mpsc::Receiver<(String, Result<Index, String>)>>,
-    /// Installed from sources: "owner/repo:id" -> version (the shared record).
+    /// Installed: "owner/repo:id" (or "local:<folder>") -> version, the game's record.
     pub installed: BTreeMap<String, String>,
-    /// Every mod folder in the game.
-    pub folders: std::collections::BTreeSet<String>,   // (the mod folders in the game)
-    /// The player's choices not applied yet: key -> version, or None to remove.
-    pub pending: BTreeMap<String, Option<String>>,
+    /// The player's choices not applied yet, one per mod.
+    pub pending: BTreeMap<String, Choice>,
     pub proposal: Option<Proposal>,
     pub problems: Option<Vec<Problem>>,
     job: Option<mpsc::Receiver<Job>>,
@@ -50,18 +92,13 @@ pub struct App {
     /// The library as last read.
     pub library: Vec<crate::registry::Entry>,
     pub new_build: String,
-    /// Track choices waiting for the set to be applied: key -> Some(track) or None (a fixed version).
-    pub pending_tracks: BTreeMap<String, Option<String>>,
     /// A newer launcher (version, sha256), once the default source is read.
     pub launcher_update: Option<(String, String)>,
     launcher_checked: bool,
     launcher_versions: Option<mpsc::Receiver<Result<crate::update::Versions, String>>>,
-    /// Settings to write once the set being installed is in (a preset's).
-    pub settings_after: Option<BTreeMap<String, String>>,
-    /// Sources a set needs that the player does not have (a dependency's), waiting for a yes:
-    /// (sources, the choices to propose again once they are read, the title).
-    pub missing_sources: Option<(Vec<String>, BTreeMap<String, Option<String>>, String)>,
-    retry: Option<(BTreeMap<String, Option<String>>, String)>,
+    /// Sources a request needs that the player does not have (a dependency's), waiting for a yes.
+    pub missing_sources: Option<(Vec<String>, Request)>,
+    retry: Option<Request>,
     /// A registry version the player asked to delete, waiting for a yes.
     pub deleting: Option<crate::registry::Entry>,
     /// Versions a bulk delete would take, waiting for a yes (some cannot be downloaded again).
@@ -89,7 +126,9 @@ pub struct App {
     /// A preset to switch to once the sources are read (after adding its sources).
     pub after_fetch: Option<Preset>,
     pub running: bool,
-    checked: Instant,
+    /// The game's record the watcher reads, and what it sees.
+    watched: Arc<Mutex<Option<PathBuf>>>,
+    seen: mpsc::Receiver<Seen>,
 }
 
 struct Sender(mpsc::Sender<Job>);
@@ -97,25 +136,56 @@ impl Progress for Sender {
     fn step(&self, text: &str) { let _ = self.0.send(Job::Step(text.to_string())); }
 }
 
+/// Every 2 s, off the window's thread: whether the game runs and the origin of its record's set,
+/// told when either changes. It ends with the window.
+fn watch(watched: Arc<Mutex<Option<PathBuf>>>) -> mpsc::Receiver<Seen> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            let ledger = watched.lock().map(|p| p.clone()).unwrap_or_default();
+            let origin = ledger.and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| Some(format!("{}@{}", v["origin"]["host"].as_str()?, v["origin"]["at"].as_i64()?)));
+            let seen = Seen { running: game::running(), origin };
+            if last.as_ref() != Some(&seen) {
+                if tx.send(seen.clone()).is_err() { return }
+                last = Some(seen);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    rx
+}
+
 impl App {
     pub fn new() -> App {
-        let config = Config::load();
+        let home = crate::config::dir();
+        let (config, told) = Config::load(&home);
         let mut installs = game::find();
         if let Some(path) = &config.game {
             if let Some(manual) = game::manual(path) { installs.insert(0, manual) }
         }
+        let mut app = App::with(config, home, installs);
+        if let Some(told) = told { app.status = told }
+        app.fetch();
+        app
+    }
+
+    /// The launcher with these settings, its folder (settings and library) and games.
+    fn with(config: Config, home: PathBuf, installs: Vec<game::Install>) -> App {
+        let watched = Arc::new(Mutex::new(None));
         let mut app = App {
-            config, installs, chosen: 0, indexes: BTreeMap::new(), loading: None,
-            installed: BTreeMap::new(), folders: Default::default(), pending: BTreeMap::new(),
-            proposal: None, problems: None, job: None, job_text: None, settings_after: None, missing_sources: None, retry: None, deleting: None, deleting_many: None, library: Vec::new(), new_build: String::new(), pending_tracks: BTreeMap::new(), launcher_update: None, launcher_checked: false, launcher_versions: None, page: Page::Home,
+            config, home, installs, chosen: 0, indexes: BTreeMap::new(), loading: None,
+            installed: BTreeMap::new(), pending: BTreeMap::new(),
+            proposal: None, problems: None, job: None, job_text: None, missing_sources: None, retry: None, deleting: None, deleting_many: None,
+            library: Vec::new(), new_build: String::new(), launcher_update: None, launcher_checked: false, launcher_versions: None, page: Page::Home,
             search: String::new(), who: None, kind: None, new_source: String::new(), new_token: String::new(),
             token_for: None, new_preset: String::new(), manual_path: String::new(), import_text: String::new(),
             uninstalling: false, trusting: None, status: String::new(), after_fetch: None, notes: BTreeMap::new(), notes_rx: None,
-            running: game::running(), checked: Instant::now(),
+            running: false, seen: watch(watched.clone()), watched,
         };
         app.read_installed();
-        app.take_host_set();
-        app.fetch();
         app
     }
 
@@ -129,7 +199,7 @@ impl App {
         if self.config.host_seen == seen { return }
         self.config.host_seen = seen;
         let mods: BTreeMap<String, String> = ledger["mods"].as_object().into_iter().flatten()
-            .filter(|(key, _)| !key.starts_with("local:"))
+            .filter(|(_, m)| m["source"] != "local")
             .filter_map(|(key, m)| Some((key.clone(), m["version"].as_str()?.to_string()))).collect();
         if self.config.save_host_presets && !mods.is_empty() {
             let name = if host.is_empty() { "Host's set".to_string() } else { host.to_string() };
@@ -143,73 +213,54 @@ impl App {
     pub fn install(&self) -> Option<&game::Install> { self.installs.get(self.chosen) }
 
     pub fn game(&self) -> Option<install::Game> {
-        self.install().map(|i| install::Game { root: i.win64.clone(), library: crate::config::dir().join("library") })
+        self.install().map(|i| install::Game { root: i.win64.clone(), library: self.home.join("library") })
     }
 
     pub fn save(&mut self) {
-        if let Err(e) = self.config.save() { self.status = format!("Settings not saved: {e}") }
+        if let Err(e) = self.config.save(&self.home) { self.status = format!("Settings not saved: {e}") }
     }
 
+    /// What the game has: its record, after every mod folder no source's record holds is taken as a
+    /// local build - kept in the library and recorded as a version of its mod. A folder changed since
+    /// is a new version; the same files are the same version (an install writing them anew too).
     pub fn read_installed(&mut self) {
-        self.read_folders();
-        // Every installed mod is in the library: a mod folder no source installed (built or copied
-        // here) goes in as it is, as a version of "local:<folder>".
-        if let Some(game) = self.game() {
-            for folder in self.unrecorded_folders() {
-                if let Err(e) = crate::registry::keep_local(&game, &folder).and_then(|v| install::record_local(&game, &folder, &v)) {
-                    self.status = e;
-                }
+        if let Ok(mut watched) = self.watched.lock() { *watched = self.game().map(|g| g.ledger_path()) }
+        self.installed.clear();
+        let Some(game) = self.game() else { return };
+        let ledger = game.ledger();
+        let records = ledger["mods"].as_object().cloned().unwrap_or_default();
+        // (each folder's manifest -> the record holding it)
+        let held: BTreeMap<String, (&String, &serde_json::Value)> = records.iter()
+            .flat_map(|(key, record)| record["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str())
+                .filter_map(|f| f.strip_prefix("ue4ss/Mods/")?.strip_suffix("/manifest.lua"))
+                .map(move |folder| (folder.to_ascii_lowercase(), (key, record))))
+            .collect();
+        let mods = game.root.join("ue4ss").join("Mods");
+        for entry in std::fs::read_dir(&mods).into_iter().flatten().flatten() {
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().join("manifest.lua").is_file() || crate::pages::runtime_folder(&folder) { continue }
+            let record = held.get(&folder.to_ascii_lowercase());
+            if record.is_some_and(|(_, r)| r["source"] != "local") { continue }
+            let build = match crate::registry::build(&game, &entry.path()) { Ok(build) => build, Err(e) => { self.status = e; continue } };
+            if record.is_some_and(|(key, r)| **key == build.key && r["version"] == build.version.as_str()) { continue }
+            if let Err(e) = crate::registry::keep(&game, &build).and_then(|_| install::record_local(&game, &build)) { self.status = e }
+        }
+        if let Some(mods) = game.ledger()["mods"].as_object() {
+            for (key, record) in mods {
+                if let Some(v) = record["version"].as_str() { self.installed.insert(key.clone(), v.to_string()); }
             }
         }
-        self.read_folders();
         self.library = self.registry();
     }
 
     /// Add a build from a folder to the library (not installed).
     pub fn add_build(&mut self) {
         let Some(game) = self.game() else { return };
-        match crate::registry::keep_build(&game, std::path::Path::new(self.new_build.trim())) {
-            Ok(v) => { self.status = format!("Added {v} to the library."); self.new_build.clear() }
+        match crate::registry::build(&game, std::path::Path::new(self.new_build.trim())).and_then(|b| crate::registry::keep(&game, &b).map(|_| b)) {
+            Ok(b) => { self.status = format!("Added {} {} to the library.", resolve::split(&b.key).1, b.version); self.new_build.clear() }
             Err(e) => self.status = e,
         }
         self.library = self.registry();
-    }
-
-    /// Mod folders the record of installed mods does not name (installed by hand or by a build).
-    fn unrecorded_folders(&self) -> Vec<String> {
-        let Some(game) = self.game() else { return Vec::new() };
-        let ledger = game.ledger();
-        let mut recorded = std::collections::BTreeSet::new();
-        for record in ledger["mods"].as_object().into_iter().flat_map(|m| m.values()) {
-            for f in record["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
-                if let Some(folder) = f.strip_prefix("ue4ss/Mods/").and_then(|r| r.split('/').next()) { recorded.insert(folder.to_string()); }
-            }
-        }
-        // A local build changed since it was recorded is taken again (a new version).
-        let mut out: Vec<String> = self.folders.iter().filter(|f| !recorded.contains(*f) && !crate::pages::runtime_folder(f)).cloned().collect();
-        for (key, version) in &self.installed {
-            if let Some(folder) = key.strip_prefix("local:") {
-                if crate::registry::local_version(&game, folder).is_some_and(|now| &now != version) { out.push(folder.to_string()) }
-            }
-        }
-        out
-    }
-
-    fn read_folders(&mut self) {
-        self.installed.clear();
-        self.folders.clear();
-        let Some(game) = self.game() else { return };
-        if let Some(mods) = game.ledger()["mods"].as_object() {
-            for (key, record) in mods {
-                if let Some(v) = record["version"].as_str() { self.installed.insert(key.clone(), v.to_string()); }
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(game.root.join("ue4ss").join("Mods")) {
-            for entry in entries.flatten() {
-                if !entry.path().join("manifest.lua").is_file() { continue }
-                self.folders.insert(entry.file_name().to_string_lossy().into_owned());
-            }
-        }
     }
 
     /// Read every source's index in the background.
@@ -231,40 +282,36 @@ impl App {
         self.indexes.iter().filter_map(|(s, i)| i.as_ref().ok().map(|i| (s.clone(), i.clone()))).collect()
     }
 
-    /// Mods installed from sources whose folders are not in their source's list (built here).
-    pub fn local_folders(&self) -> Vec<String> {
+    pub fn sources_read(&self) -> bool { self.indexes.len() >= self.config.sources.len() }
+
+    /// Local mods: those no source has, installed or in the library (once the sources are read).
+    pub fn local_keys(&self) -> Vec<String> {
+        if !self.sources_read() { return Vec::new() }
         let indexes = self.ready_indexes();
         let catalog = Catalog { indexes: &indexes };
-        let _ = &catalog;
-        let owned: Vec<String> = indexes.values().flat_map(|i| i.mods.values()).flat_map(|m| m.folders.clone()).collect();
-        // (installed ones and those only in the library: a local mod taken out of the game can be put back)
-        let mut out: Vec<String> = self.folders.iter().cloned()
-            .chain(self.library.iter().filter_map(|e| e.key.strip_prefix("local:").map(str::to_string)))
-            .filter(|f| !owned.contains(f) && !crate::pages::runtime_folder(f)).collect();
+        let mut out: Vec<String> = self.installed.iter().map(|(k, v)| (k, v))
+            .chain(self.library.iter().map(|e| (&e.key, &e.version)))
+            .filter(|(k, v)| resolve::dev(v) && catalog.get(k).is_none())
+            .map(|(k, _)| k.clone()).collect();
         out.sort();
         out.dedup();
         out
     }
 
-    /// Propose a set for the player's choices; it waits in `proposal` for a yes (or `problems`).
-    pub fn propose(&mut self, fixed: BTreeMap<String, Option<String>>, title: &str) {
+    /// Propose a set for a request; it waits in `proposal` for a yes (or `problems`). A request that
+    /// installs nothing (only tracks or settings change) takes effect at once.
+    pub fn propose(&mut self, request: Request) {
+        let Some(game) = self.game() else { return };
         let indexes = self.ready_indexes();
-        let catalog = Catalog { indexes: &indexes };
-        // (local builds are taken as they are: no source checks them)
-        let kept: Vec<String> = self.installed.keys().chain(fixed.keys()).filter(|k| k.starts_with("local:")).cloned().collect();
-        match resolve::propose(&catalog, &self.installed, &fixed, &kept) {
-            Ok((set, changes)) if changes.is_empty() => {
-                let _ = set;
-                // (only the tracks change: nothing to install)
-                for (key, track) in std::mem::take(&mut self.pending_tracks) {
-                    match track { Some(t) => { self.config.tracks.insert(key, t); } None => { self.config.tracks.remove(&key); } }
-                }
-                self.save();
-                self.status = "Nothing to install.".into();
+        let offer = crate::registry::offer(&game, Catalog { indexes: &indexes });
+        match resolve::propose(&offer, &self.installed, &request.fixed) {
+            Ok((_, changes)) if changes.is_empty() => {
+                let title = request.title.clone();
+                self.status = self.take_effect(request).unwrap_or_else(|| format!("{title}: nothing to install."));
             }
             Ok((set, changes)) => {
                 self.read_notes(&changes);
-                self.proposal = Some(Proposal { title: title.into(), set, changes })
+                self.proposal = Some(Proposal { request, set, changes })
             }
             Err(problems) => {
                 let mut sources: Vec<String> = problems.iter().filter_map(|p| p.needs.as_ref())
@@ -272,26 +319,61 @@ impl App {
                     .filter(|s| s != "local" && !self.config.sources.iter().any(|x| &x.name == s)).collect();
                 sources.sort(); sources.dedup();
                 if sources.is_empty() { self.problems = Some(problems) }
-                else { self.missing_sources = Some((sources, fixed, title.to_string())) }
+                else { self.missing_sources = Some((sources, request)) }
             }
         }
     }
 
-    /// Add the sources a set needs (the player said yes) and propose it again once they are read.
+    /// A request's tracks and settings take effect (its set is in the game). Tells what failed.
+    fn take_effect(&mut self, request: Request) -> Option<String> {
+        for (key, track) in request.tracks {
+            match track { Some(t) => { self.config.tracks.insert(key, t); } None => { self.config.tracks.remove(&key); } }
+        }
+        self.save();
+        self.write_settings(&request.settings).err().map(|e| format!("Settings not restored: {e}"))
+    }
+
+    /// The player's choices on the Mods page, as one request.
+    pub fn apply_choices(&mut self) {
+        let fixed = self.pending.iter().map(|(k, c)| (k.clone(), c.version().cloned())).collect();
+        let tracks = self.pending.iter().map(|(k, c)| (k.clone(), c.track().cloned()))
+            .filter(|(k, t)| t.as_ref() != self.config.tracks.get(k)).collect();
+        self.propose(Request { title: "Apply your changes".into(), fixed, tracks, ..Request::default() });
+    }
+
+    /// What a mod is now.
+    pub fn installed_choice(&self, key: &str) -> Choice {
+        match (self.installed.get(key), self.config.tracks.get(key)) {
+            (None, _) => Choice::None,
+            (Some(v), Some(t)) if !resolve::dev(v) => Choice::Track(t.clone(), v.clone()),
+            (Some(v), _) => Choice::Version(v.clone()),
+        }
+    }
+
+    /// What the player chose for a mod (what it is, when nothing).
+    pub fn chosen(&self, key: &str) -> Choice {
+        self.pending.get(key).cloned().unwrap_or_else(|| self.installed_choice(key))
+    }
+
+    pub fn choose(&mut self, key: &str, choice: Choice) {
+        if choice == self.installed_choice(key) { self.pending.remove(key); } else { self.pending.insert(key.to_string(), choice); }
+    }
+
+    /// Add the sources a request needs (the player said yes) and propose it again once they are read.
     pub fn add_missing_sources(&mut self) {
-        let Some((sources, fixed, title)) = self.missing_sources.take() else { return };
+        let Some((sources, request)) = self.missing_sources.take() else { return };
         for name in sources { self.config.sources.push(crate::config::Source { name, token: None }) }
         self.save();
         self.fetch();
-        self.retry = Some((fixed, title));
+        self.retry = Some(request);
     }
 
-    /// Installed mods with a newer release in their source: key -> that release.
-    /// Mods following a track whose track has moved on: key -> the version it means now.
+    /// Mods following a track whose track has moved on: key -> the version it means now (a local
+    /// build stays: it was put in by hand).
     pub fn updates(&self) -> BTreeMap<String, String> {
         let indexes = self.ready_indexes();
         let catalog = Catalog { indexes: &indexes };
-        self.installed.iter().filter_map(|(key, have)| {
+        self.installed.iter().filter(|(_, have)| !resolve::dev(have)).filter_map(|(key, have)| {
             let track = self.config.tracks.get(key)?;
             let m = catalog.get(key)?;
             let now = resolve::track(m, track)?;
@@ -309,7 +391,7 @@ impl App {
         for c in changes {
             let Some(to) = &c.to else { continue };
             let (source, id) = resolve::split(&c.key);
-            if source == "local" || self.notes.contains_key(&(c.key.clone(), to.clone())) { continue }
+            if resolve::dev(to) || self.notes.contains_key(&(c.key.clone(), to.clone())) { continue }
             self.notes.insert((c.key.clone(), to.clone()), None);
             let (key, version, source, tag, token) = (c.key.clone(), to.clone(), source.to_string(), format!("{id}-v{to}"), self.config.token(source));
             let tx = tx.clone();
@@ -343,7 +425,7 @@ impl App {
     /// Back to the versions the failing mods had before the last change.
     pub fn go_back(&mut self) {
         let fixed = self.failed_since_change().into_iter().map(|(key, _, _, before)| (key, Some(before))).collect();
-        self.propose(fixed, "Go back to the earlier versions");
+        self.propose(Request { title: "Go back to the earlier versions".into(), fixed, ..Request::default() });
     }
 
     /// The game's notice of updates waiting in the launcher (it shows them in its Mods screen).
@@ -357,30 +439,28 @@ impl App {
         let _ = install::write_atomic(&game.home().join("launcher.json"), serde_json::json!({"updates": names}).to_string().as_bytes());
     }
 
-    /// The base of the modpack is not (all) in this game: the first install.
+    fn base_key() -> String { format!("{}:{}", mods::BASE_SOURCE, BASE_MOD) }
+
+    /// The base is not in this game: the first install. (Only Core: an older set has no UI Kit - live 11-21,
+    /// the old release installed read "Witch It+ is not in this game yet".) A local build of Core is Core.
     pub fn needs_first_install(&self) -> bool {
-        // (a mod put in by hand is recorded by its folder, "local:Core": the same mod as "core"; live Windows VM 11-20)
-        BASE_MODS.iter().any(|m| !self.installed.keys().any(|k| resolve::split(k).1.eq_ignore_ascii_case(m))) && self.install().is_some()
+        !self.installed.contains_key(&App::base_key()) && self.install().is_some()
     }
 
     pub fn first_install(&mut self) {
         let indexes = self.ready_indexes();
-        let mut fixed = BTreeMap::new();
-        for m in BASE_MODS {
-            let key = format!("{}:{}", mods::BASE_SOURCE, m);
-            let Some(version) = indexes.get(mods::BASE_SOURCE).and_then(|i| i.mods.get(m)).and_then(|x| resolve::track(x, "latest")) else {
-                self.status = "The Witch It+ source is not read yet (or offline): try again in a moment.".into();
-                return;
-            };
-            self.pending_tracks.insert(key.clone(), Some("latest".into()));
-            fixed.insert(key, Some(version));
-        }
-        self.propose(fixed, "Install Witch It+");
+        let key = App::base_key();
+        let Some(version) = indexes.get(mods::BASE_SOURCE).and_then(|i| i.mods.get(BASE_MOD)).and_then(|x| resolve::track(x, "latest")) else {
+            self.status = "The Witch It+ source is not read yet (or offline): try again in a moment.".into();
+            return;
+        };
+        self.propose(Request { title: "Install Witch It+".into(), fixed: BTreeMap::from([(key.clone(), Some(version))]),
+            tracks: BTreeMap::from([(key, Some("latest".into()))]), ..Request::default() });
     }
 
     pub fn update_all(&mut self) {
         let fixed = self.updates().into_iter().map(|(k, v)| (k, Some(v))).collect();
-        self.propose(fixed, "Update mods");
+        self.propose(Request { title: "Update mods".into(), fixed, ..Request::default() });
     }
 
     pub fn apply_preset(&mut self, preset: &Preset) {
@@ -390,18 +470,17 @@ impl App {
             .filter(|s| s != "local" && !self.config.sources.iter().any(|x| &x.name == s)).collect();
         unknown.dedup();
         if !unknown.is_empty() { self.trusting = Some((preset.clone(), unknown)); return }
-        if self.indexes.len() < self.config.sources.len() { self.status = "Reading the sources… try again in a moment.".into(); return }
-        self.settings_after = Some(preset.settings.clone());
+        if !self.sources_read() { self.status = "Reading the sources… try again in a moment.".into(); return }
         // (a preset names a version, or a track - "latest" or "nightly" - that means its newest version now and
         // that the mod follows from then on)
-        let mut fixed: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut request = Request { title: format!("Switch to “{}”", preset.name), settings: preset.settings.clone(), ..Request::default() };
         for (key, v) in &preset.mods {
             let Some(version) = self.preset_version(key, v) else { self.status = format!("No {v} version of {} in its source.", resolve::split(key).1); return };
-            self.pending_tracks.insert(key.clone(), TRACKS.contains(&v.as_str()).then(|| v.clone()));
-            fixed.insert(key.clone(), Some(version));
+            request.tracks.insert(key.clone(), TRACKS.contains(&v.as_str()).then(|| v.clone()));
+            request.fixed.insert(key.clone(), Some(version));
         }
-        for key in self.installed.keys() { fixed.entry(key.clone()).or_insert(None); }
-        self.propose(fixed, &format!("Switch to “{}”", preset.name));
+        for key in self.installed.keys() { request.fixed.entry(key.clone()).or_insert(None); }
+        self.propose(request);
     }
 
     /// Add the sources a preset needs (the player said yes), then switch to it once they are read.
@@ -437,9 +516,9 @@ impl App {
             for w in &wanted { install::fetch(&game, w, tokens.get(&w.source).cloned().flatten().as_deref(), progress)?; }
             progress.step("Comparing the files…");
             let bad = crate::care::check(&game, &wanted)?;
-            if bad.is_empty() { return Ok("Every mod's files are as their versions have them.".into()) }
+            if bad.is_empty() { return Ok(Outcome::Told("Every mod's files are as their versions have them.".into())) }
             let fixed = crate::care::repair(&game, &wanted, &bad)?;
-            Ok(format!("Repaired {fixed} file{} that differed from their versions.", if fixed == 1 { "" } else { "s" }))
+            Ok(Outcome::Changed(format!("Repaired {fixed} file{} that differed from their versions.", if fixed == 1 { "" } else { "s" })))
         });
     }
 
@@ -448,8 +527,13 @@ impl App {
         let Some(game) = self.game() else { return };
         self.run_job("Removing every mod…", move |progress| {
             install::apply(&game, &[], progress)?;
-            Ok("Removed: the game is plain Witch It again. (Your mods' settings stay, for a later install.)".into())
+            Ok(Outcome::Changed("Removed: the game is plain Witch It again. (Your mods' settings stay, for a later install.)".into()))
         });
+    }
+
+    /// Close the game (it may take seconds: a job).
+    pub fn close_game(&mut self) {
+        self.run_job("Closing the game…", |_| { game::close(); Ok(Outcome::Told("Witch It was closed.".into())) });
     }
 
     /// A zip for a bug report, shown in its folder.
@@ -461,7 +545,7 @@ impl App {
     }
 
     /// Run work in the background with progress in the status line.
-    fn run_job(&mut self, start: &str, work: impl FnOnce(&dyn Progress) -> Result<String, String> + Send + 'static) {
+    fn run_job(&mut self, start: &str, work: impl FnOnce(&dyn Progress) -> Result<Outcome, String> + Send + 'static) {
         if self.busy() { return }
         let (tx, rx) = mpsc::channel();
         self.job = Some(rx);
@@ -473,54 +557,44 @@ impl App {
     }
 
     pub fn save_preset(&mut self, name: &str) {
-        let mods = self.installed.iter().map(|(k, v)| (k.clone(), self.config.tracks.get(k).cloned().unwrap_or_else(|| v.clone()))).collect();
+        let mods = self.installed.iter().map(|(k, v)| (k.clone(), self.config.tracks.get(k).filter(|_| !resolve::dev(v)).cloned().unwrap_or_else(|| v.clone()))).collect();
         let preset = Preset { name: name.to_string(), host: String::new(), mods, settings: self.read_settings() };
         if self.config.add_preset(preset) { self.save() } else { self.status = "A preset with these mods exists already.".into() }
     }
 
-    /// Install the proposal's set in the background.
+    /// Install the proposal's set in the background; its request takes effect when it is in.
     pub fn accept(&mut self) {
-        let Some(proposal) = self.proposal.take() else { return };
+        let Some(Proposal { request, set, .. }) = self.proposal.take() else { return };
         let Some(game) = self.game() else { return };
         self.config.previous = self.installed.clone();
         self.config.changed_at = now();
         self.save();
         let indexes = self.ready_indexes();
         let tokens: BTreeMap<String, Option<String>> = self.config.sources.iter().map(|s| (s.name.clone(), self.config.token(&s.name))).collect();
-        let (tx, rx) = mpsc::channel();
         self.pending.clear();
-        self.job = Some(rx);
-        self.job_text = Some("Starting…".into());
-        std::thread::spawn(move || {
-            let progress = Sender(tx.clone());
-            let result = (|| {
-                let wanted = install::wanted(&game, &indexes, &proposal.set)?;
-                for w in &wanted {
-                    let token = tokens.get(&w.source).cloned().flatten();
-                    install::fetch(&game, w, token.as_deref(), &progress)?;
-                }
-                install::apply(&game, &wanted, &progress)?;
-                Ok(format!("{}: done.", proposal.title))
-            })();
-            let _ = tx.send(Job::Done(result));
+        self.run_job("Starting…", move |progress| {
+            let wanted = install::wanted(&game, &indexes, &set)?;
+            for w in &wanted { install::fetch(&game, w, tokens.get(&w.source).cloned().flatten().as_deref(), progress)?; }
+            install::apply(&game, &wanted, progress)?;
+            Ok(Outcome::Installed(request))
         });
     }
 
     pub fn busy(&self) -> bool { self.job.is_some() }
 
-    /// Once a frame: background results, and every 2 s whether the game runs.
+    /// Once a frame: background results.
     pub fn tick(&mut self) {
         if let Some(rx) = &self.loading {
             let mut read = false;
             while let Ok((source, result)) = rx.try_recv() { self.indexes.insert(source, result); read = true }
-            if read && self.indexes.len() >= self.config.sources.len() { self.tell_game() }
+            if read && self.sources_read() { self.tell_game() }
         }
         if let Some(rx) = &self.notes_rx {
             while let Ok((key, text)) = rx.try_recv() { self.notes.insert(key, Some(text)); }
         }
-        if self.indexes.len() >= self.config.sources.len() {
+        if self.sources_read() {
             if let Some(preset) = self.after_fetch.take() { self.apply_preset(&preset) }
-            if let Some((fixed, title)) = self.retry.take() { self.propose(fixed, &title) }
+            if let Some(request) = self.retry.take() { self.propose(request) }
         }
         if !self.launcher_checked && self.config.launcher_updates != "never" {
             self.launcher_checked = true;
@@ -545,29 +619,22 @@ impl App {
             if let Some(result) = finished {
                 self.job = None;
                 self.job_text = None;
+                let restart = |text: String, running: bool| if running { format!("{text} Restart the game to use the changes.") } else { text };
                 self.status = match result {
-                    Ok(text) if self.running => format!("{text} Restart the game to use the changes."),
-                    Ok(text) => text,
+                    Ok(Outcome::Installed(request)) => {
+                        let done = restart(format!("{}: done.", request.title), self.running);
+                        self.take_effect(request).map_or(done.clone(), |e| format!("{done} {e}"))
+                    }
+                    Ok(Outcome::Changed(text)) => restart(text, self.running),
+                    Ok(Outcome::Told(text)) => text,
                     Err(e) => format!("Not finished: {e}"),
                 };
-                let tracks = std::mem::take(&mut self.pending_tracks);
-                if self.status.contains("done.") {
-                    for (key, track) in tracks {
-                        match track { Some(t) => { self.config.tracks.insert(key, t); } None => { self.config.tracks.remove(&key); } }
-                    }
-                    self.save();
-                }
-                if let Some(settings) = self.settings_after.take() {
-                    if !settings.is_empty() && self.status.ends_with("done.") { self.write_settings(&settings) }
-                }
                 self.read_installed();
             }
         }
-        if self.checked.elapsed() >= Duration::from_secs(2) {
-            self.running = game::running();
-            self.checked = Instant::now();
-            self.take_host_set();
-        }
+        let mut origin_changed = false;
+        while let Ok(seen) = self.seen.try_recv() { self.running = seen.running; origin_changed |= seen.origin.is_some() }
+        if origin_changed { self.take_host_set() }
     }
 
     /// The mods' settings (each mod's settings.json and the shared hotkeys.json).
@@ -583,12 +650,14 @@ impl App {
         out
     }
 
-    fn write_settings(&mut self, settings: &BTreeMap<String, String>) {
-        let Some(root) = self.install().and_then(game::saved_root) else { return };
+    fn write_settings(&self, settings: &BTreeMap<String, String>) -> Result<(), String> {
+        if settings.is_empty() { return Ok(()) }
+        let root = self.install().and_then(game::saved_root).ok_or("the game's saved folder is not known")?;
         for (rel, text) in settings {
             if rel.contains("..") { continue }
-            if let Err(e) = install::write_atomic(&root.join(rel), text.as_bytes()) { self.status = format!("Settings not restored: {e}") }
+            install::write_atomic(&root.join(rel), text.as_bytes())?;
         }
+        Ok(())
     }
 
     /// Does a source still list this version?
@@ -597,7 +666,6 @@ impl App {
         self.indexes.get(source).and_then(|i| i.as_ref().ok()).is_some_and(|i| i.mods.get(id).is_some_and(|m| m.versions.contains_key(version)))
     }
 
-    /// Can a mod set's version be had: kept here, or still in its source?
     /// The version a preset's entry means: the version itself, or a track's newest version in the source.
     pub fn preset_version(&self, key: &str, entry: &str) -> Option<String> {
         if !TRACKS.contains(&entry) { return Some(entry.to_string()) }
@@ -605,6 +673,7 @@ impl App {
         Catalog { indexes: &indexes }.get(key).and_then(|m| resolve::track(m, entry))
     }
 
+    /// Can a mod set's version be had: kept here, or still in its source?
     pub fn available(&self, key: &str, version: &str) -> bool {
         if TRACKS.contains(&version) { return self.preset_version(key, version).is_some() }
         self.game().is_some_and(|g| crate::registry::has(&g, key, version)) || self.in_source(key, version)
@@ -684,3 +753,127 @@ impl App {
 }
 
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    struct Quiet;
+    impl Progress for Quiet { fn step(&self, _: &str) {} }
+
+    /// A launcher with its own folder and a game holding mod A 1.0.0 of the source me/mods (which has A 1.1.0
+    /// and B 1.0.0 too).
+    fn launcher(name: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("witchit-plus-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = install::Game { root: dir.join("game"), library: dir.join("home").join("library") };
+        std::fs::create_dir_all(game.home()).unwrap();
+        let mut index = Index::default();
+        for (id, folder, versions) in [("a", "A", &["1.0.0", "1.1.0"][..]), ("b", "B", &["1.0.0"][..])] {
+            let mut m = crate::mods::Mod { folders: vec![folder.into()], ..Default::default() };
+            for v in versions {
+                let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                zip.start_file(format!("ue4ss/Mods/{folder}/manifest.lua"), zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(format!("return {{version='{v}',mod='{id}',source='me/mods'}}").as_bytes()).unwrap();
+                let bytes = zip.finish().unwrap().into_inner();
+                install::write_atomic(&crate::registry::path(&game, &format!("me/mods:{id}"), v), &bytes).unwrap();
+                m.versions.insert(v.to_string(), crate::mods::Version { sha256: install::sha256_hex(&bytes), ..Default::default() });
+            }
+            index.mods.insert(id.to_string(), m);
+        }
+        let indexes: BTreeMap<String, Index> = [("me/mods".to_string(), index.clone())].into_iter().collect();
+        let wanted = install::wanted(&game, &indexes, &[("me/mods:a".to_string(), "1.0.0".to_string())].into_iter().collect()).unwrap();
+        install::apply(&game, &wanted, &Quiet).unwrap();
+        let config = Config { sources: vec![crate::config::Source { name: "me/mods".into(), token: None }], ..Config::default() };
+        let mut app = App::with(config, dir.join("home"), vec![game::Install { store: game::Store::Manual, win64: game.root.clone() }]);
+        app.indexes.insert("me/mods".into(), Ok(index));
+        (app, dir)
+    }
+
+    fn finish(app: &mut App) {
+        for _ in 0..1000 {
+            app.tick();
+            if !app.busy() { return }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the job did not end");
+    }
+
+    #[test]
+    fn a_cancelled_request_never_takes_effect() {
+        // (review 22.11 A3: a preset chosen and cancelled had its tracks and settings applied by the next install)
+        let (mut app, dir) = launcher("cancel");
+        assert_eq!(app.installed.get("me/mods:a").map(String::as_str), Some("1.0.0"));
+        let preset = Preset { name: "P".into(), mods: [("me/mods:a".to_string(), "latest".to_string())].into_iter().collect(), ..Default::default() };
+        app.apply_preset(&preset);
+        assert_eq!(app.proposal.as_ref().unwrap().request.tracks, [("me/mods:a".to_string(), Some("latest".to_string()))].into_iter().collect());
+        app.proposal = None;   // (Cancel)
+        // Another install (of another mod): only its own request takes effect.
+        app.choose("me/mods:b", Choice::Version("1.0.0".into()));
+        app.apply_choices();
+        app.accept();
+        finish(&mut app);
+        assert_eq!(app.status, "Apply your changes: done.");
+        assert_eq!(app.installed.get("me/mods:b").map(String::as_str), Some("1.0.0"));
+        assert!(app.config.tracks.is_empty(), "the cancelled preset's track: {:?}", app.config.tracks);
+        app.choose("me/mods:a", Choice::Version("1.1.0".into()));
+        app.apply_choices();
+        app.accept();
+        finish(&mut app);
+        assert_eq!(app.installed.get("me/mods:a").map(String::as_str), Some("1.1.0"));
+        // A choice on the Mods page stays through an unrelated job, and takes effect with its own request.
+        app.choose("me/mods:a", Choice::Track("latest".into(), "1.1.0".into()));
+        app.check_and_repair();
+        finish(&mut app);
+        assert_eq!(app.status, "Every mod's files are as their versions have them.");
+        assert!(app.config.tracks.is_empty() && app.pending.contains_key("me/mods:a"));
+        app.apply_choices();
+        assert_eq!(app.config.tracks.get("me/mods:a").map(String::as_str), Some("latest"), "nothing to install: it takes effect at once");
+        // An accepted preset takes effect whole.
+        app.pending.clear();
+        app.config.tracks.clear();
+        let preset = Preset { mods: [("me/mods:a".to_string(), "1.0.0".to_string())].into_iter().collect(), ..preset };
+        app.config.tracks.insert("me/mods:a".into(), "latest".into());
+        app.apply_preset(&preset);
+        app.accept();
+        finish(&mut app);
+        assert_eq!(app.installed.get("me/mods:a").map(String::as_str), Some("1.0.0"));
+        assert!(!app.installed.contains_key("me/mods:b"), "a preset is the whole set");
+        assert!(app.config.tracks.is_empty(), "the preset names a version: the mod stays on it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_build_in_the_game_is_one_version_of_its_mod() {
+        // (review 22.11 A2: each look at a reinstalled build recorded it again, dated anew, and the library grew)
+        let (mut app, dir) = launcher("local");
+        let folder = dir.join("game/ue4ss/Mods/A");
+        std::fs::write(folder.join("manifest.lua"), "return {version='1.1.0',mod='a',source='me/mods'}").unwrap();
+        std::fs::write(folder.join("new.lua"), "x").unwrap();
+        // (copied in by hand: the record of the source's version goes - the folder is no longer what it installed)
+        let game = app.game().unwrap();
+        let mut ledger = game.ledger();
+        ledger["mods"]["me/mods:a"]["files"] = serde_json::json!([]);
+        install::write_atomic(&game.ledger_path(), ledger.to_string().as_bytes()).unwrap();
+        app.read_installed();
+        let version = app.installed["me/mods:a"].clone();
+        assert!(version.starts_with("1.1.0-dev.") && game.ledger()["mods"]["me/mods:a"]["source"] == "local", "{version}");
+        let builds = |app: &App| app.library.iter().filter(|e| resolve::dev(&e.version)).count();
+        assert_eq!(builds(&app), 1);
+        // Installed again from the library (its files written anew), and looked at again: the same version.
+        app.choose("me/mods:a", Choice::Version("1.0.0".into()));
+        app.apply_choices();
+        app.accept();
+        finish(&mut app);
+        app.choose("me/mods:a", Choice::Version(version.clone()));
+        app.apply_choices();
+        app.accept();
+        finish(&mut app);
+        app.read_installed();
+        assert_eq!(app.installed["me/mods:a"], version);
+        assert_eq!(builds(&app), 1, "one build, one version");
+        assert_eq!(app.installed_choice("me/mods:a"), Choice::Version(version));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

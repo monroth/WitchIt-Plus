@@ -1,6 +1,6 @@
 [package]
 name = "witchit-plus"
-version = "0.1.0"
+version = "0.1.1-nightly.202611300031"
 edition = "2021"
 description = "Witch It+ launcher: mods, versions, presets and launching the game"
 

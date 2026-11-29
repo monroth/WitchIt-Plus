@@ -4,7 +4,7 @@
 # mixed case, so a folder of lower-case links stands in for them.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-work=${WORK:-/mnt/SATA-1/Temp/WitchIt-claude}
+work=${WORK:?set WORK to the folder that holds native-build/ (the MSVC libraries) and launcher-target/}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/launcher-target}
 sdk=$work/native-build/D
 libs=$CARGO_TARGET_DIR/winlibs

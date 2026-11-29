@@ -103,7 +103,7 @@ pub fn repair(game: &Game, wanted: &[Wanted], bad: &[(String, String)]) -> Resul
 }
 
 fn archive_files(game: &Game, w: &Wanted) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let path = crate::registry::path(game, &w.key(), &w.version);
+    let path = crate::registry::path(game, &w.key, &w.version);
     let file = std::fs::File::open(&path).map_err(|e| format!("{} {}: {e}", w.id, w.version))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", w.id))?;
     let mut out = Vec::new();
@@ -185,8 +185,8 @@ mod tests {
             zip.write_all(body.as_bytes()).unwrap();
         }
         let bytes = zip.finish().unwrap().into_inner();
-        let core = Wanted { source: "me/mods".into(), id: "core".into(), version: "1.0.0".into(), sha256: install::sha256_hex(&bytes), folders: vec!["A".into()] };
-        install::write_atomic(&crate::registry::path(&game, &core.key(), &core.version), &bytes).unwrap();
+        let core = Wanted { key: "me/mods:core".into(), source: "me/mods".into(), id: "core".into(), version: "1.0.0".into(), sha256: install::sha256_hex(&bytes), folders: vec!["A".into()] };
+        install::write_atomic(&crate::registry::path(&game, &core.key, &core.version), &bytes).unwrap();
         install::apply(&game, &[core.clone()], &Quiet).unwrap();
         assert!(check(&game, &[core.clone()]).unwrap().is_empty(), "as installed: nothing to repair");
         std::fs::write(dir.join("ue4ss/Mods/A/a.lua"), "broken").unwrap();
