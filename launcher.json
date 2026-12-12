@@ -7,6 +7,10 @@
   "0.1.1-nightly.202611300031": {
    "linux": "cc6714decbef999b8f580bbfdcb89f853ff63da1484e0da838cc7c7544e3ac06",
    "windows": "bef81a1bb2b1168d19f1db54124ca6aaee8b6067aea63f804fe809a9ab0250aa"
+  },
+  "0.2.0": {
+   "linux": "680ccd0e55777aa44684b55c13faf5595471437855cd10d514017ce4a4295a45",
+   "windows": "ffa2eae2f40a6cdec004e30d8e333394685c05c18ef212145633a9b375304480"
   }
  }
 }
