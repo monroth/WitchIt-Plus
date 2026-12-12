@@ -93,12 +93,15 @@ pub fn build(game: &Game, dir: &Path) -> Result<Build, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         hasher.add(rel, &bytes);
     }
-    let base = crate::mods::manifest_field(&text, "version").unwrap_or_else(|| "0.0.0".into());
+    // (the release it is of: a built nightly's manifest carries its whole version - TODO 349 - so a folder
+    // copied from one is a local build of that nightly's release)
+    let release = crate::mods::manifest_field(&text, "version").and_then(|v| resolve::base(&v)).unwrap_or([0, 0, 0]);
+    let base = format!("{}.{}.{}", release[0], release[1], release[2]);
     let hash = hasher.hex()[..8].to_string();
     // (its name when this content came before: in the library, or in the game's record)
     let recorded = game.ledger()["mods"][&key]["version"].as_str().map(str::to_string);
     let known = list(game).into_iter().filter(|e| e.key == key).map(|e| e.version).chain(recorded)
-        .find(|v| resolve::build_of(v).is_some_and(|(_, h)| h == hash) && resolve::base(v) == resolve::release(&base));
+        .find(|v| resolve::build_of(v).is_some_and(|(_, h)| h == hash) && resolve::base(v) == Some(release));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let version = known.unwrap_or_else(|| format!("{base}-dev.{}+{hash}", stamp(now)));
     Ok(Build { key, version, files })
@@ -255,6 +258,23 @@ mod tests {
         std::fs::create_dir_all(game.home()).unwrap();
         install::record_local(&game, &second).unwrap();
         assert_eq!(build(&game, &mods.join("Mine")).unwrap().version, second.version);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copied_nightly_is_a_local_build_of_its_release() {
+        // (TODO 349: a nightly's manifest carries its whole version; a folder copied by hand is still a
+        // version of the grammar, and the same content again is the same build)
+        let dir = std::env::temp_dir().join(format!("witchit-plus-nightly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("ue4ss/Mods");
+        write(&mods.join("Imp/manifest.lua"), "return {version='0.41.1-nightly.202612020416',mod='imp',source='me/mods'}");
+        write(&mods.join("Imp/a.lua"), "x");
+        let game = Game { root: dir.clone(), library: dir.join("library") };
+        let first = build(&game, &mods.join("Imp")).unwrap();
+        assert!(first.version.starts_with("0.41.1-dev.") && resolve::dev(&first.version), "{}", first.version);
+        keep(&game, &first).unwrap();
+        assert_eq!(build(&game, &mods.join("Imp")).unwrap().version, first.version);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

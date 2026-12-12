@@ -16,6 +16,9 @@ const BASE_MOD: &str = "core";
 #[derive(PartialEq, Clone, Copy)]
 pub enum Page { Home, Mods, Presets, Versions, Sources, Settings }
 
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ModsTab { All, Gameplay, Creative, Utility, Installed }
+
 /// A mod's state, installed or chosen: not installed, a version (a local build too), or a track
 /// ("latest" or "nightly") and the version it means.
 #[derive(Clone, PartialEq, Debug)]
@@ -81,6 +84,9 @@ pub struct App {
     pub chosen: usize,
     pub indexes: BTreeMap<String, Result<Index, String>>,
     loading: Option<mpsc::Receiver<(String, Result<Index, String>)>>,
+    /// Mods' icons read with their sources' indexes ("owner/repo:id" -> image), made textures as they come.
+    pub(crate) icons_rx: Option<mpsc::Receiver<(String, eframe::egui::ColorImage)>>,
+    pub icons: BTreeMap<String, eframe::egui::TextureHandle>,
     /// Installed: "owner/repo:id" (or "local:<folder>") -> version, the game's record.
     pub installed: BTreeMap<String, String>,
     /// The player's choices not applied yet, one per mod.
@@ -104,9 +110,14 @@ pub struct App {
     /// Versions a bulk delete would take, waiting for a yes (some cannot be downloaded again).
     pub deleting_many: Option<Vec<crate::registry::Entry>>,
     pub page: Page,
+    pub mods_tab: ModsTab,
+    pub selected_mod: Option<String>,
+    pub filters_open: bool,
+    pub save_preset_open: bool,
+    pub import_preset_open: bool,
+    pub show_change_folder: bool,
     pub search: String,
     pub who: Option<crate::pages::Who>,
-    pub kind: Option<crate::pages::Kind>,
     pub new_source: String,
     pub new_token: String,
     pub token_for: Option<String>,
@@ -120,9 +131,10 @@ pub struct App {
     /// waiting for a yes to add them.
     pub trusting: Option<(Preset, Vec<String>)>,
     pub status: String,
-    /// Release notes of the versions a proposal installs: (key, version) -> text (None: being read).
+    /// Release notes of versions shown in proposals or the mod inspector: (key, version) -> text (None: being read).
     pub notes: BTreeMap<(String, String), Option<String>>,
-    notes_rx: Option<mpsc::Receiver<((String, String), String)>>,
+    notes_tx: mpsc::Sender<((String, String), String)>,
+    notes_rx: mpsc::Receiver<((String, String), String)>,
     /// A preset to switch to once the sources are read (after adding its sources).
     pub after_fetch: Option<Preset>,
     pub running: bool,
@@ -175,14 +187,17 @@ impl App {
     /// The launcher with these settings, its folder (settings and library) and games.
     fn with(config: Config, home: PathBuf, installs: Vec<game::Install>) -> App {
         let watched = Arc::new(Mutex::new(None));
+        let (notes_tx, notes_rx) = mpsc::channel();
         let mut app = App {
-            config, home, installs, chosen: 0, indexes: BTreeMap::new(), loading: None,
+            config, home, installs, chosen: 0, indexes: BTreeMap::new(), loading: None, icons_rx: None, icons: BTreeMap::new(),
             installed: BTreeMap::new(), pending: BTreeMap::new(),
             proposal: None, problems: None, job: None, job_text: None, missing_sources: None, retry: None, deleting: None, deleting_many: None,
-            library: Vec::new(), new_build: String::new(), launcher_update: None, launcher_checked: false, launcher_versions: None, page: Page::Home,
-            search: String::new(), who: None, kind: None, new_source: String::new(), new_token: String::new(),
+            library: Vec::new(), new_build: String::new(), launcher_update: None, launcher_checked: false, launcher_versions: None,
+            page: Page::Home, mods_tab: ModsTab::All, selected_mod: None, filters_open: false,
+            save_preset_open: false, import_preset_open: false, show_change_folder: false,
+            search: String::new(), who: None, new_source: String::new(), new_token: String::new(),
             token_for: None, new_preset: String::new(), manual_path: String::new(), import_text: String::new(),
-            uninstalling: false, trusting: None, status: String::new(), after_fetch: None, notes: BTreeMap::new(), notes_rx: None,
+            uninstalling: false, trusting: None, status: String::new(), after_fetch: None, notes: BTreeMap::new(), notes_tx, notes_rx,
             running: false, seen: watch(watched.clone()), watched,
         };
         app.read_installed();
@@ -263,19 +278,27 @@ impl App {
         self.library = self.registry();
     }
 
-    /// Read every source's index in the background.
+    /// Read every source's index in the background, then its mods' icons.
     pub fn fetch(&mut self) {
         let (tx, rx) = mpsc::channel();
+        let (icons_tx, icons_rx) = mpsc::channel();
         for source in self.config.sources.clone() {
-            let tx = tx.clone();
+            let (tx, icons_tx) = (tx.clone(), icons_tx.clone());
             let token = self.config.token(&source.name);
             std::thread::spawn(move || {
                 let result = mods::fetch(&source.name, token.as_deref());
-                let _ = tx.send((source.name, result));
+                let index = result.as_ref().ok().cloned();
+                let _ = tx.send((source.name.clone(), result));
+                for (id, m) in index.iter().flat_map(|i| &i.mods) {
+                    if let Some(image) = mods::icon(&source.name, m, token.as_deref()) {
+                        let _ = icons_tx.send((format!("{}:{id}", source.name), image));
+                    }
+                }
             });
         }
         self.indexes.clear();
         self.loading = Some(rx);
+        self.icons_rx = Some(icons_rx);
     }
 
     pub fn ready_indexes(&self) -> BTreeMap<String, Index> {
@@ -385,22 +408,25 @@ impl App {
         }).collect()
     }
 
+    /// Lazily read the release notes for one (key, version) in the background.
+    pub fn fetch_note_for(&mut self, key: &str, version: &str) {
+        let (source, id) = resolve::split(key);
+        if source == "local" || resolve::dev(version) || self.notes.contains_key(&(key.to_string(), version.to_string())) { return }
+        self.notes.insert((key.to_string(), version.to_string()), None);
+        let (k, v, source, tag, token) = (key.to_string(), version.to_string(), source.to_string(), format!("{id}-v{version}"), self.config.token(source));
+        let tx = self.notes_tx.clone();
+        std::thread::spawn(move || {
+            let text = mods::release_notes(&source, &tag, token.as_deref()).unwrap_or_default();
+            let _ = tx.send(((k, v), text));
+        });
+    }
+
     /// Read the release notes of the versions these changes install (in the background).
     fn read_notes(&mut self, changes: &[Change]) {
-        let (tx, rx) = mpsc::channel();
         for c in changes {
             let Some(to) = &c.to else { continue };
-            let (source, id) = resolve::split(&c.key);
-            if resolve::dev(to) || self.notes.contains_key(&(c.key.clone(), to.clone())) { continue }
-            self.notes.insert((c.key.clone(), to.clone()), None);
-            let (key, version, source, tag, token) = (c.key.clone(), to.clone(), source.to_string(), format!("{id}-v{to}"), self.config.token(source));
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let text = mods::release_notes(&source, &tag, token.as_deref()).unwrap_or_default();
-                let _ = tx.send(((key, version), text));
-            });
+            self.fetch_note_for(&c.key, to);
         }
-        self.notes_rx = Some(rx);
     }
 
     /// Mods that failed in the game's last start since the last change, and the version each had
@@ -461,6 +487,91 @@ impl App {
     pub fn update_all(&mut self) {
         let fixed = self.updates().into_iter().map(|(k, v)| (k, Some(v))).collect();
         self.propose(Request { title: "Update mods".into(), fixed, ..Request::default() });
+    }
+
+    /// Default choice when clicking "+ Install" on a mod: Latest release by default, falling back to
+    /// Latest nightly only when the mod has no stable release yet.
+    pub fn default_install_choice(&self, m: &mods::Mod) -> Option<Choice> {
+        if let Some(v) = resolve::track(m, "latest") {
+            return Some(Choice::Track("latest".into(), v));
+        }
+        resolve::track(m, "nightly").map(|v| Choice::Track("nightly".into(), v))
+    }
+
+    /// What switching every installed mod to a track ("latest" or "nightly") fixes: each installed mod
+    /// a source has (its local builds too - user 12-11) with the track's version now, None when it has none on
+    /// it. ("nightly" is the newest of the nightlies and releases: a release newer than every nightly is it.)
+    /// Libraries only follow the track (they come with what needs them) - unless only libraries are
+    /// in (Core alone): then they are what switches.
+    fn track_targets(&self, track: &str) -> (BTreeMap<String, Option<String>>, Vec<String>) {
+        let indexes = self.ready_indexes();
+        let catalog = Catalog { indexes: &indexes };
+        let is_lib = |m: &mods::Mod| m.tags.iter().any(|t| t == "library" || t == "technical");
+        let mut mods = BTreeMap::new();
+        let mut libs = BTreeMap::new();
+        for key in self.installed.keys() {
+            let Some(m) = catalog.get(key) else { continue };
+            let target = resolve::track(m, track);
+            if is_lib(m) { libs.insert(key.clone(), target); } else { mods.insert(key.clone(), target); }
+        }
+        if mods.is_empty() { (libs, Vec::new()) } else { (mods, libs.into_keys().collect()) }
+    }
+
+    /// Would switching to a track change anything: an installed mod not on the track's version, where
+    /// the track has one (user 12-11: a mod without a release - or nightly - is no reason for the button).
+    pub fn track_switch_needed(&self, track: &str) -> bool {
+        if !self.sources_read() { return false }
+        self.track_targets(track).0.iter()
+            .any(|(key, target)| target.as_ref().is_some_and(|v| self.installed.get(key) != Some(v)))
+    }
+
+    /// Switch every installed mod to "latest" (the newest releases) or "nightly"; the mods follow that
+    /// track from then on. The installed mods are fixed, the solver picks the libraries for them.
+    pub fn switch_all_track(&mut self, track: &str) {
+        if !self.sources_read() {
+            self.status = "Reading sources… try again in a moment.".into();
+            return;
+        }
+        let (targets, libs) = self.track_targets(track);
+        let mut fixed = BTreeMap::new();
+        let mut tracks: BTreeMap<String, Option<String>> = libs.into_iter().map(|k| (k, Some(track.to_string()))).collect();
+        let mut no_version = Vec::new();
+        for (key, target) in targets {
+            match target {
+                Some(v) => { fixed.insert(key.clone(), Some(v)); tracks.insert(key, Some(track.to_string())); }
+                None => no_version.push(resolve::split(&key).1.to_string()),
+            }
+        }
+        if fixed.is_empty() {
+            self.status = if no_version.is_empty() {
+                "No mods from sources installed to switch.".into()
+            } else {
+                format!("No {track} version available for: {}.", no_version.join(", "))
+            };
+            return;
+        }
+        let label = if track == "nightly" { "Switch all mods to latest nightly" } else { "Switch all mods to latest release" };
+        if !no_version.is_empty() {
+            self.status = format!("Skipped (no {track} version): {}.", no_version.join(", "));
+        }
+        self.propose(Request { title: label.into(), fixed, tracks, ..Request::default() });
+    }
+
+    /// Which saved preset matches the currently installed mod set (if any).
+    pub fn active_preset(&self) -> Option<&Preset> {
+        if self.installed.is_empty() { return None }
+        self.config.presets.iter().find(|p| {
+            if p.mods.len() != self.installed.len() { return false }
+            p.mods.iter().all(|(k, v)| {
+                let Some(have) = self.installed.get(k) else { return false };
+                if TRACKS.contains(&v.as_str()) {
+                    self.preset_version(k, v).as_deref() == Some(have.as_str())
+                        || self.config.tracks.get(k).map(String::as_str) == Some(v.as_str())
+                } else {
+                    have == v
+                }
+            })
+        })
     }
 
     pub fn apply_preset(&mut self, preset: &Preset) {
@@ -589,9 +700,7 @@ impl App {
             while let Ok((source, result)) = rx.try_recv() { self.indexes.insert(source, result); read = true }
             if read && self.sources_read() { self.tell_game() }
         }
-        if let Some(rx) = &self.notes_rx {
-            while let Ok((key, text)) = rx.try_recv() { self.notes.insert(key, Some(text)); }
-        }
+        while let Ok((key, text)) = self.notes_rx.try_recv() { self.notes.insert(key, Some(text)); }
         if self.sources_read() {
             if let Some(preset) = self.after_fetch.take() { self.apply_preset(&preset) }
             if let Some(request) = self.retry.take() { self.propose(request) }
@@ -605,7 +714,7 @@ impl App {
         if let Some(Ok(result)) = self.launcher_versions.as_ref().map(|rx| rx.try_recv()) {
             self.launcher_versions = None;
             // (no launcher.json yet, or offline: nothing to offer)
-            self.launcher_update = result.ok().and_then(|v| crate::update::newer(&v, self.config.launcher_nightly));
+            self.launcher_update = result.ok().and_then(|v| crate::update::newer(&v));
             if self.config.launcher_updates == "auto" && self.launcher_update.is_some() && !self.busy() { self.update_launcher() }
         }
         if let Some(rx) = &self.job {
@@ -874,6 +983,67 @@ mod tests {
         assert_eq!(app.installed["me/mods:a"], version);
         assert_eq!(builds(&app), 1, "one build, one version");
         assert_eq!(app.installed_choice("me/mods:a"), Choice::Version(version));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_track_switch_and_who_classification() {
+        let (mut app, dir) = launcher("bulk-track");
+        // Add a nightly version to mod A and verify default_install_choice prefers latest release.
+        let mut idx = app.indexes.get("me/mods").unwrap().as_ref().unwrap().clone();
+        idx.mods.get_mut("a").unwrap().versions.insert(
+            "1.2.0-nightly.202612020416".into(),
+            crate::mods::Version::default(),
+        );
+        app.indexes.insert("me/mods".into(), Ok(idx.clone()));
+        assert_eq!(
+            app.default_install_choice(idx.mods.get("a").unwrap()),
+            Some(Choice::Track("latest".into(), "1.1.0".into()))
+        );
+
+        // Bulk switch to nightly proposes 1.2.0-nightly and sets track = nightly.
+        app.switch_all_track("nightly");
+        let prop = app.proposal.as_ref().expect("nightly proposal");
+        assert_eq!(prop.set.get("me/mods:a").map(String::as_str), Some("1.2.0-nightly.202612020416"));
+        assert_eq!(prop.request.tracks.get("me/mods:a"), Some(&Some("nightly".into())));
+        app.proposal = None;
+
+        // Bulk switch to latest proposes 1.1.0 and sets track = latest.
+        app.switch_all_track("latest");
+        let prop = app.proposal.as_ref().expect("latest proposal");
+        assert_eq!(prop.set.get("me/mods:a").map(String::as_str), Some("1.1.0"));
+        assert_eq!(prop.request.tracks.get("me/mods:a"), Some(&Some("latest".into())));
+        app.proposal = None;
+
+        // The switch buttons show only when they change something (user 12-11).
+        assert!(app.track_switch_needed("latest") && app.track_switch_needed("nightly"));   // (a 1.0.0)
+        app.installed.insert("me/mods:a".into(), "1.1.0".into());
+        assert!(!app.track_switch_needed("latest") && app.track_switch_needed("nightly"));
+        app.installed.insert("me/mods:a".into(), "1.2.0-nightly.202612020416".into());
+        assert!(app.track_switch_needed("latest") && !app.track_switch_needed("nightly"));
+        // (a mod with no release is no reason for "latest release")
+        idx.mods.get_mut("b").unwrap().versions = [("2.0.0-nightly.202612020416".to_string(), crate::mods::Version::default())].into_iter().collect();
+        app.indexes.insert("me/mods".into(), Ok(idx.clone()));
+        app.installed.insert("me/mods:a".into(), "1.1.0".into());
+        app.installed.insert("me/mods:b".into(), "2.0.0-nightly.202612020416".into());
+        assert!(!app.track_switch_needed("latest"));
+        // (a local build is switched too - user 12-11)
+        app.installed.insert("me/mods:a".into(), "1.1.0-dev.202612110837+abcdef12".into());
+        assert!(app.track_switch_needed("latest"));
+        // ("latest nightly" is a release newer than every nightly)
+        idx.mods.get_mut("a").unwrap().versions.insert("1.2.0".into(), crate::mods::Version::default());
+        app.indexes.insert("me/mods".into(), Ok(idx.clone()));
+        app.installed.insert("me/mods:a".into(), "1.2.0".into());
+        app.installed.remove("me/mods:b");
+        assert!(!app.track_switch_needed("nightly") && !app.track_switch_needed("latest"));
+
+        // Creative+host mods (Switch links, Editor tweaks) classify as Builder (Map makers only), not match Host.
+        let switch_links = crate::mods::Mod { tags: vec!["creative".into(), "host".into()], sync: false, ..Default::default() };
+        let pause_mod = crate::mods::Mod { tags: vec!["host".into(), "utility".into()], sync: false, ..Default::default() };
+        let imp = crate::mods::Mod { tags: vec!["gameplay".into(), "host".into(), "client".into()], sync: true, ..Default::default() };
+        assert_eq!(crate::pages::who(&switch_links), crate::pages::Who::Builder);
+        assert_eq!(crate::pages::who(&pause_mod), crate::pages::Who::Host);
+        assert_eq!(crate::pages::who(&imp), crate::pages::Who::Everyone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

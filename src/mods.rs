@@ -1,5 +1,6 @@
 // The mods: what the sources offer (their witchit-mods.json) and what is installed (the
 // updater's ledger and each mod folder's manifest.lua).
+use eframe::egui;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -33,6 +34,10 @@ pub struct Mod {
     pub sync: bool,
     #[serde(default)]
     pub folders: Vec<String>,
+    /// Its icon: a PNG in its source's repository, "icons/<id>.png", empty when it has none. (User 12-11:
+    /// the picture is the source's, not the mod's - shown without downloading the mod.)
+    #[serde(default)]
+    pub icon: String,
     #[serde(default)]
     pub versions: BTreeMap<String, Version>,
 }
@@ -51,19 +56,39 @@ fn agent() -> ureq::Agent {
 #[cfg(not(windows))]
 fn agent() -> ureq::Agent { ureq::AgentBuilder::new().build() }
 
-/// A source's index. A public source's is read as a plain file of its default branch; with a
-/// token (a private source) through GitHub's API, the only place the token is sent.
-pub fn fetch(source: &str, token: Option<&str>) -> Result<Index, String> {
-    let body = match token {
-        None => agent().get(&format!("https://raw.githubusercontent.com/{source}/HEAD/witchit-mods.json")).call(),
-        Some(token) => agent().get(&format!("https://api.github.com/repos/{source}/contents/witchit-mods.json"))
+/// A file of a source's default branch. A public source's is read as a plain file; with a token
+/// (a private source) through GitHub's API, the only place the token is sent.
+pub fn file(source: &str, path: &str, token: Option<&str>, cap: u64) -> Result<Vec<u8>, String> {
+    let response = match token {
+        None => agent().get(&format!("https://raw.githubusercontent.com/{source}/HEAD/{path}")).call(),
+        Some(token) => agent().get(&format!("https://api.github.com/repos/{source}/contents/{path}"))
             .set("Authorization", &format!("Bearer {token}"))
             .set("Accept", "application/vnd.github.raw")
             .set("X-GitHub-Api-Version", "2022-11-28")
             .call(),
-    }.map_err(|e| format!("{source}: {e}"))?
-        .into_string().map_err(|e| format!("{source}: {e}"))?;
-    serde_json::from_str(&body).map_err(|e| format!("{source}: the index cannot be read: {e}"))
+    }.map_err(|e| format!("{source}: {e}"))?;
+    read_capped(response, cap).map_err(|e| format!("{source} {path}: {e}"))
+}
+
+/// A source's index.
+pub fn fetch(source: &str, token: Option<&str>) -> Result<Index, String> {
+    let body = file(source, "witchit-mods.json", token, 64 * 1024 * 1024)?;
+    serde_json::from_slice(&body).map_err(|e| format!("{source}: the index cannot be read: {e}"))
+}
+
+/// A mod's icon from its source, as an image (None: it has none, or it cannot be read or is no PNG).
+pub fn icon(source: &str, m: &Mod, token: Option<&str>) -> Option<egui::ColorImage> {
+    // (only a PNG under icons/ of the source: the index cannot point anywhere else in the repository)
+    let path = m.icon.strip_prefix("icons/").filter(|n| n.ends_with(".png") && !n.contains('/') && !n.contains(".."))?;
+    let bytes = file(source, &format!("icons/{path}"), token, 1024 * 1024).ok()?;
+    decode_icon(&bytes)
+}
+
+/// A PNG as a 128 x 128 image (shown at 56 points: sharp on a doubled screen too).
+pub fn decode_icon(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?
+        .resize_to_fill(128, 128, image::imageops::FilterType::Lanczos3).into_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
 /// A file of a public repository's default branch.
@@ -157,5 +182,23 @@ mod tests {
         assert_eq!(manifest_key("return {id='FillAPotPlus',mode='x',mod='fillapot-plus',source='me/mods'}", "FillAPotPlus"), "me/mods:fillapot-plus");
         assert_eq!(manifest_key("return {id='AutoHost',version='0.2.0'}", "AutoHost"), "local:AutoHost");
         assert_eq!(manifest_key("return {id='ExampleMod',mod='example-mod'}", "ExampleMod"), "local:ExampleMod", "a mod without a source is local");
+    }
+
+    #[test]
+    fn icons() {
+        // (any PNG becomes 128 x 128; anything else, or a path outside icons/, is no icon)
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(100, 50, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let icon = decode_icon(&png).expect("a PNG");
+        assert_eq!(icon.size, [128, 128]);
+        assert_eq!(icon.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+        assert!(decode_icon(b"not a png").is_none());
+        for path in ["", "../witchit-mods.json", "icons/../x.png", "icons/a/b.png", "icons/x.jpg", "x.png"] {
+            assert!(super::icon("nobody/none", &Mod { icon: path.into(), ..Default::default() }, None).is_none(), "{path}");
+        }
+        let index: Index = serde_json::from_str(r#"{"mods":{"a":{"icon":"icons/a.png"},"b":{}}}"#).unwrap();
+        assert_eq!(index.mods["a"].icon, "icons/a.png");
+        assert_eq!(index.mods["b"].icon, "");
     }
 }

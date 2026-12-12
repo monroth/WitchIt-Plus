@@ -21,11 +21,11 @@ pub fn fetch() -> Result<Versions, String> {
 fn platform() -> &'static str { if cfg!(windows) { "windows" } else { "linux" } }
 fn asset() -> &'static str { if cfg!(windows) { "witchit-plus.exe" } else { "witchit-plus" } }
 
-/// The newest launcher version for this platform that is newer than this one.
-pub fn newer(versions: &Versions, nightly: bool) -> Option<(String, String)> {
+/// The newest launcher release for this platform that is newer than this one.
+pub fn newer(versions: &Versions) -> Option<(String, String)> {
     let mine = crate::resolve::chronology(VERSION)?;
     versions.iter()
-        .filter(|(v, _)| nightly || crate::resolve::release(v).is_some())
+        .filter(|(v, _)| crate::resolve::release(v).is_some())
         .filter_map(|(v, files)| Some((crate::resolve::chronology(v)?, v.clone(), files.get(platform())?.clone())))
         .filter(|(c, _, _)| *c > mine)
         .max()
@@ -74,7 +74,6 @@ mod tests {
         versions.insert("0.0.1".to_string(), files("old"));
         versions.insert("99.0.0".to_string(), files("new"));
         versions.insert("99.0.1-nightly.5".to_string(), files("night"));
-        assert_eq!(super::newer(&versions, false).map(|(v, _)| v).as_deref(), Some("99.0.0"));
-        assert_eq!(super::newer(&versions, true).map(|(v, _)| v).as_deref(), Some("99.0.1-nightly.5"));
+        assert_eq!(super::newer(&versions).map(|(v, _)| v).as_deref(), Some("99.0.0"));
     }
 }

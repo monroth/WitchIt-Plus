@@ -29,6 +29,11 @@ pub struct Preset {
 #[serde(default)]
 pub struct Config {
     pub sources: Vec<Source>,
+    /// The default sources this player has had: one added to the defaults later is added once on the next start
+    /// (user 12-11: 0.1.0 had Core and Modpack only); one the player removed stays removed. (Absent in older
+    /// settings: none known yet.)
+    #[serde(default)]
+    pub known_defaults: Vec<String>,
     /// The game folder the player picked (else the one found).
     pub game: Option<PathBuf>,
     /// Keep the mod sets of hosts the game joined as presets.
@@ -41,9 +46,8 @@ pub struct Config {
     /// Mods that follow a track ("latest" or "nightly") and are updated with it; others stay on
     /// the version chosen.
     pub tracks: BTreeMap<String, String>,
-    /// Updates of the launcher: "auto", "ask" or "never"; following releases or nightlies.
+    /// Updates of the launcher (its releases only - user 12-11: nightlies are handed out by hand): "auto", "ask" or "never".
     pub launcher_updates: String,
-    pub launcher_nightly: bool,
     /// The set installed before the last change and when that change was made: a mod that fails
     /// in the game after it can go back.
     pub previous: BTreeMap<String, String>,
@@ -53,7 +57,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            sources: [crate::mods::BASE_SOURCE, crate::mods::MODPACK_SOURCE, crate::mods::ANIUM_SOURCE].map(|name| Source { name: name.to_string(), token: None }).to_vec(),
+            sources: DEFAULT_SOURCES.map(|name| Source { name: name.to_string(), token: None }).to_vec(),
+            known_defaults: DEFAULT_SOURCES.map(String::from).to_vec(),
             game: None,
             save_host_presets: true,
             host_seen: String::new(),
@@ -62,12 +67,14 @@ impl Default for Config {
             show_libraries: false,
             tracks: BTreeMap::new(),
             launcher_updates: "ask".into(),
-            launcher_nightly: false,
             previous: BTreeMap::new(),
             changed_at: 0,
         }
     }
 }
+
+/// The sources a new player starts with: the base, the Witch It+ mods and Anium's (private: usable with a token).
+pub const DEFAULT_SOURCES: [&str; 3] = [crate::mods::BASE_SOURCE, crate::mods::MODPACK_SOURCE, crate::mods::ANIUM_SOURCE];
 
 pub fn dir() -> PathBuf {
     let base = if cfg!(windows) {
@@ -103,6 +110,7 @@ impl Config {
         if !config.sources.iter().any(|s| s.name == crate::mods::BASE_SOURCE) {
             config.sources.insert(0, Source { name: crate::mods::BASE_SOURCE.to_string(), token: None });
         }
+        config.add_new_defaults();
         (config, told)
     }
 
@@ -115,6 +123,15 @@ impl Config {
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         crate::secret::owner_only(&tmp);
         std::fs::rename(tmp, d.join("config.json")).map_err(|e| e.to_string())
+    }
+
+    /// Default sources this player has not had yet are added (once: then they are known).
+    fn add_new_defaults(&mut self) {
+        for name in DEFAULT_SOURCES {
+            if self.known_defaults.iter().any(|k| k == name) { continue }
+            if !self.sources.iter().any(|s| s.name == name) { self.sources.push(Source { name: name.to_string(), token: None }) }
+            self.known_defaults.push(name.to_string());
+        }
     }
 
     pub fn token(&self, source: &str) -> Option<String> {
@@ -155,5 +172,32 @@ mod tests {
         let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
         assert_eq!(kept, vec![broken.to_string()], "the unreadable file is kept as it was");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_default_sources_come_once() {
+        // (settings of 0.1.0: Core and Modpack, no record of defaults)
+        let dir = std::env::temp_dir().join(format!("witchit-plus-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"sources": [{"name": "monroth/WitchIt-Core"}, {"name": "monroth/WitchIt-Modpack"}, {"name": "someone/else"}]}"#).unwrap();
+        let (mut config, _) = Config::load(&dir);
+        let names = |c: &Config| c.sources.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&config), vec!["monroth/WitchIt-Core", "monroth/WitchIt-Modpack", "someone/else", crate::mods::ANIUM_SOURCE]);
+        // (removed by the player: it stays removed)
+        config.sources.retain(|s| s.name != crate::mods::ANIUM_SOURCE);
+        config.save(&dir).unwrap();
+        let (config, _) = Config::load(&dir);
+        assert_eq!(names(&config), vec!["monroth/WitchIt-Core", "monroth/WitchIt-Modpack", "someone/else"]);
+        // (a new player has them all, known)
+        let (config, _) = Config::load(&dir.join("none"));
+        assert_eq!(names(&config), DEFAULT_SOURCES.to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_sources_include_base_modpack_and_anium() {
+        let names: Vec<String> = Config::default().sources.into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec![crate::mods::BASE_SOURCE, crate::mods::MODPACK_SOURCE, crate::mods::ANIUM_SOURCE]);
     }
 }

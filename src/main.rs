@@ -6,6 +6,7 @@
 mod app;
 mod care;
 mod config;
+mod desktop;
 mod game;
 mod install;
 mod mods;
@@ -28,11 +29,16 @@ impl eframe::App for app::App {
     }
 }
 
+/// The launcher's icon (assets/icon/make_icon.py): the window's, so the taskbar shows it.
+const ICON: &[u8] = include_bytes!("../assets/icon/witchit-plus.png");
+
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([980.0, 680.0]).with_min_inner_size([760.0, 520.0]).with_title("Witch It+"),
-        ..Default::default()
-    };
+    let icon = image::load_from_memory(ICON).map(|i| i.into_rgba8()).ok()
+        .map(|i| egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() });
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1080.0, 720.0]).with_min_inner_size([800.0, 560.0])
+        .with_title("Witch It+").with_app_id(desktop::APP_ID);
+    if let Some(icon) = icon { viewport = viewport.with_icon(icon) }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("Witch It+", options, Box::new(|cc| {
         theme::apply(&cc.egui_ctx);
         update::sweep();
