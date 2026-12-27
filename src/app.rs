@@ -97,11 +97,16 @@ pub struct App {
     pub job_text: Option<String>,
     /// The library as last read.
     pub library: Vec<crate::registry::Entry>,
+    /// The library's mods that moved to another source: old key -> new key (registry::moved).
+    pub moved: BTreeMap<String, String>,
     pub new_build: String,
     /// A newer launcher (version, sha256), once the default source is read.
     pub launcher_update: Option<(String, String)>,
     launcher_checked: bool,
     launcher_versions: Option<mpsc::Receiver<Result<crate::update::Versions, String>>>,
+    /// The newer launcher being downloaded off the window's thread (TODO 376: in the window's thread the window froze for
+    /// seconds and "Updating…" never showed): its installed file, or why not.
+    launcher_download: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     /// Sources a request needs that the player does not have (a dependency's), waiting for a yes.
     pub missing_sources: Option<(Vec<String>, Request)>,
     retry: Option<Request>,
@@ -192,7 +197,7 @@ impl App {
             config, home, installs, chosen: 0, indexes: BTreeMap::new(), loading: None, icons_rx: None, icons: BTreeMap::new(),
             installed: BTreeMap::new(), pending: BTreeMap::new(),
             proposal: None, problems: None, job: None, job_text: None, missing_sources: None, retry: None, deleting: None, deleting_many: None,
-            library: Vec::new(), new_build: String::new(), launcher_update: None, launcher_checked: false, launcher_versions: None,
+            library: Vec::new(), moved: BTreeMap::new(), new_build: String::new(), launcher_update: None, launcher_checked: false, launcher_versions: None, launcher_download: None,
             page: Page::Home, mods_tab: ModsTab::All, selected_mod: None, filters_open: false,
             save_preset_open: false, import_preset_open: false, show_change_folder: false,
             search: String::new(), who: None, new_source: String::new(), new_token: String::new(),
@@ -266,6 +271,30 @@ impl App {
             }
         }
         self.library = self.registry();
+        self.settle();
+    }
+
+    /// Once the sources are read (TODO 434): an installed mod none of them lists is kept in the library - it cannot
+    /// be downloaded again - and a mod that moved to another source is followed there.
+    fn settle(&mut self) {
+        let Some(game) = self.game().filter(|_| self.sources_read()) else { return };
+        let indexes = self.ready_indexes();
+        let catalog = Catalog { indexes: &indexes };
+        for (key, version) in self.installed.iter().filter(|(k, _)| catalog.get(k).is_none()) {
+            if let Err(e) = crate::registry::keep_installed(&game, key, version) { self.status = e }
+        }
+        self.library = self.registry();
+        self.moved = crate::registry::moved(&game, &catalog);
+        if self.config.follow(&self.moved, |key, v| TRACKS.contains(&v) || catalog.get(key).is_some_and(|m| m.versions.contains_key(v))) { self.save() }
+    }
+
+    /// The version a mod that moved to `new` takes there in place of `have`: its track's now, else the same one,
+    /// else the newest.
+    fn version_there(&self, catalog: &Catalog, new: &str, have: &str) -> Option<String> {
+        let m = catalog.get(new)?;
+        self.config.tracks.get(new).and_then(|t| resolve::track(m, t))
+            .or_else(|| m.versions.contains_key(have).then(|| have.to_string()))
+            .or_else(|| self.default_install_choice(m)?.version().cloned())
     }
 
     /// Add a build from a folder to the library (not installed).
@@ -307,32 +336,57 @@ impl App {
 
     pub fn sources_read(&self) -> bool { self.indexes.len() >= self.config.sources.len() }
 
-    /// Local mods: those no source has, installed or in the library (once the sources are read).
+    /// The mods no source lists: the installed ones, and the library's local builds (once the sources are read).
     pub fn local_keys(&self) -> Vec<String> {
         if !self.sources_read() { return Vec::new() }
         let indexes = self.ready_indexes();
         let catalog = Catalog { indexes: &indexes };
         let mut out: Vec<String> = self.installed.iter().map(|(k, v)| (k, v))
             .chain(self.library.iter().map(|e| (&e.key, &e.version)))
-            .filter(|(k, v)| resolve::dev(v) && catalog.get(k).is_none())
+            .filter(|(k, v)| (resolve::dev(v) || self.installed.get(*k) == Some(*v)) && catalog.get(k).is_none())
             .map(|(k, _)| k.clone()).collect();
         out.sort();
         out.dedup();
         out
     }
 
+    /// Why no source has this mod.
+    pub fn unlisted(&self, key: &str) -> String {
+        let source = resolve::split(key).0;
+        if let Some(new) = self.moved.get(key) { format!("moved to {}", resolve::split(new).0) }
+        else if !self.config.sources.iter().any(|s| s.name == source) { format!("source {source} is not added (Sources)") }
+        else if !matches!(self.indexes.get(source), Some(Ok(_))) { format!("source {source} could not be read (check token)") }
+        else { format!("removed from {source}") }
+    }
+
     /// Propose a set for a request; it waits in `proposal` for a yes (or `problems`). A request that
     /// installs nothing (only tracks or settings change) takes effect at once.
-    pub fn propose(&mut self, request: Request) {
+    pub fn propose(&mut self, mut request: Request) {
         let Some(game) = self.game() else { return };
         let indexes = self.ready_indexes();
         let offer = crate::registry::offer(&game, Catalog { indexes: &indexes });
+        // (an installed mod that moved to another source comes from there with any change - two mods never share a
+        // folder; a local build of it only gives way to the player's choice of it there)
+        for (old, new) in &self.moved {
+            let Some(have) = self.installed.get(old).filter(|_| !request.fixed.contains_key(old)) else { continue };
+            if resolve::dev(have) && !request.fixed.contains_key(new) { continue }
+            let Some(version) = self.version_there(&offer.catalog, new, have) else { continue };
+            request.fixed.insert(old.clone(), None);
+            request.fixed.entry(new.clone()).or_insert(Some(version));
+        }
         match resolve::propose(&offer, &self.installed, &request.fixed) {
             Ok((_, changes)) if changes.is_empty() => {
                 let title = request.title.clone();
                 self.status = self.take_effect(request).unwrap_or_else(|| format!("{title}: nothing to install."));
             }
-            Ok((set, changes)) => {
+            Ok((set, mut changes)) => {
+                // (a mod that moved is one row)
+                for (old, new) in &self.moved {
+                    let Some(from) = changes.iter().find(|c| &c.key == old && c.to.is_none()).and_then(|c| c.from.clone()) else { continue };
+                    let Some(there) = changes.iter_mut().find(|c| &c.key == new && c.from.is_none()) else { continue };
+                    (there.from, there.why) = (Some(from), format!("moved to {}", resolve::split(new).0));
+                    changes.retain(|c| &c.key != old);
+                }
                 self.read_notes(&changes);
                 self.proposal = Some(Proposal { request, set, changes })
             }
@@ -391,8 +445,8 @@ impl App {
         self.retry = Some(request);
     }
 
-    /// Mods following a track whose track has moved on: key -> the version it means now (a local
-    /// build stays: it was put in by hand).
+    /// Mods following a track whose track has moved on, and mods that moved to another source: key -> the version
+    /// it means now (a local build stays: it was put in by hand).
     pub fn updates(&self) -> BTreeMap<String, String> {
         let indexes = self.ready_indexes();
         let catalog = Catalog { indexes: &indexes };
@@ -405,7 +459,10 @@ impl App {
                 _ => true,
             };
             newer.then(|| (key.clone(), now))
-        }).collect()
+        }).chain(self.moved.iter().filter_map(|(old, new)| {
+            let have = self.installed.get(old).filter(|v| !resolve::dev(v))?;
+            Some((new.clone(), self.version_there(&catalog, new, have)?))
+        })).collect()
     }
 
     /// Lazily read the release notes for one (key, version) in the background.
@@ -698,7 +755,7 @@ impl App {
         if let Some(rx) = &self.loading {
             let mut read = false;
             while let Ok((source, result)) = rx.try_recv() { self.indexes.insert(source, result); read = true }
-            if read && self.sources_read() { self.tell_game() }
+            if read && self.sources_read() { self.settle(); self.tell_game() }
         }
         while let Ok((key, text)) = self.notes_rx.try_recv() { self.notes.insert(key, Some(text)); }
         if self.sources_read() {
@@ -716,6 +773,13 @@ impl App {
             // (no launcher.json yet, or offline: nothing to offer)
             self.launcher_update = result.ok().and_then(|v| crate::update::newer(&v));
             if self.config.launcher_updates == "auto" && self.launcher_update.is_some() && !self.busy() { self.update_launcher() }
+        }
+        if let Some(Ok(result)) = self.launcher_download.as_ref().map(|rx| rx.try_recv()) {
+            self.launcher_download = None;
+            match result {
+                Ok(exe) => crate::update::restart(&exe),
+                Err(e) => self.status = format!("The launcher was not updated: {e}"),
+            }
         }
         if let Some(rx) = &self.job {
             let mut finished = None;
@@ -775,11 +839,18 @@ impl App {
         self.indexes.get(source).and_then(|i| i.as_ref().ok()).is_some_and(|i| i.mods.get(id).is_some_and(|m| m.versions.contains_key(version)))
     }
 
-    /// The version a preset's entry means: the version itself, or a track's newest version in the source.
+    /// The version a preset's entry means: the version itself, or a track's newest version in the source (of a mod
+    /// no source lists: in the library).
     pub fn preset_version(&self, key: &str, entry: &str) -> Option<String> {
         if !TRACKS.contains(&entry) { return Some(entry.to_string()) }
         let indexes = self.ready_indexes();
-        Catalog { indexes: &indexes }.get(key).and_then(|m| resolve::track(m, entry))
+        match (Catalog { indexes: &indexes }).get(key) {
+            Some(m) => resolve::track(m, entry),
+            None => {
+                let kept = self.library.iter().filter(|e| e.key == key).map(|e| (e.version.clone(), mods::Version::default())).collect();
+                resolve::track(&mods::Mod { versions: kept, ..Default::default() }, entry)
+            }
+        }
     }
 
     /// Can a mod set's version be had: kept here, or still in its source?
@@ -802,13 +873,16 @@ impl App {
 
     /// Replace this launcher with the newer one and start it.
     pub fn update_launcher(&mut self) {
+        if self.launcher_download.is_some() { return }
         let Some((version, sha)) = self.launcher_update.clone() else { return };
         self.status = format!("Updating the launcher to {version}…");
-        match crate::update::install(&version, &sha) {
-            Ok(exe) => crate::update::restart(&exe),
-            Err(e) => self.status = format!("The launcher was not updated: {e}"),
-        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(crate::update::install(&version, &sha)); });
+        self.launcher_download = Some(rx);
     }
+
+    /// Is the newer launcher being downloaded now?
+    pub fn updating_launcher(&self) -> bool { self.launcher_download.is_some() }
 
     /// Check for a newer launcher again (after its settings change).
     pub fn recheck_launcher(&mut self) { self.launcher_checked = false; self.launcher_update = None; }
@@ -950,6 +1024,88 @@ mod tests {
         assert_eq!(app.installed.get("me/mods:a").map(String::as_str), Some("1.0.0"));
         assert!(!app.installed.contains_key("me/mods:b"), "a preset is the whole set");
         assert!(app.config.tracks.is_empty(), "the preset names a version: the mod stays on it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mod_its_source_took_away_holds_nothing_up() {
+        // (TODO 434: "its source does not list it" at every change, and the mod nowhere to be removed)
+        let (mut app, dir) = launcher("unlisted");
+        let game = app.game().unwrap();
+        app.indexes.get_mut("me/mods").unwrap().as_mut().unwrap().mods.remove("a");
+        // (installed by the game's own updater: the library never had it)
+        for e in app.registry().iter().filter(|e| e.key == "me/mods:a") { crate::registry::remove(e).unwrap() }
+        app.read_installed();
+        assert_eq!(app.library.iter().filter(|e| e.key == "me/mods:a").map(|e| e.version.as_str()).collect::<Vec<_>>(), ["1.0.0"], "kept: no source gives it again");
+        assert_eq!((app.local_keys(), app.unlisted("me/mods:a").as_str()), (vec!["me/mods:a".to_string()], "removed from me/mods"));
+        assert!(app.moved.is_empty() && app.updates().is_empty());
+        let change = |app: &mut App, key: &str, choice: Choice| {
+            app.choose(key, choice);
+            app.apply_choices();
+            assert!(app.problems.is_none(), "{:?}", app.problems);
+            app.accept();
+            finish(app);
+            assert_eq!(app.status, "Apply your changes: done.");
+        };
+        // Another mod comes, and it stays as it is; the check of the files knows it.
+        change(&mut app, "me/mods:b", Choice::Version("1.0.0".into()));
+        assert_eq!(app.installed.keys().collect::<Vec<_>>(), ["me/mods:a", "me/mods:b"]);
+        app.check_and_repair();
+        finish(&mut app);
+        assert_eq!(app.status, "Every mod's files are as their versions have them.");
+        // It can go, and come back from the library - by a preset following a track too.
+        change(&mut app, "me/mods:a", Choice::None);
+        assert!(!game.root.join("ue4ss/Mods/A").exists() && !app.installed.contains_key("me/mods:a"));
+        change(&mut app, "me/mods:a", Choice::Version("1.0.0".into()));
+        assert!(game.root.join("ue4ss/Mods/A/manifest.lua").is_file());
+        assert!(app.available("me/mods:a", "latest") && !app.available("me/mods:a", "1.1.0"));
+        // The same with its source removed from the list ("Installed mods stay").
+        app.config.sources.clear();
+        app.indexes.clear();
+        app.read_installed();
+        assert_eq!(app.unlisted("me/mods:a"), "source me/mods is not added (Sources)");
+        change(&mut app, "me/mods:b", Choice::None);
+        assert_eq!(app.installed.keys().collect::<Vec<_>>(), ["me/mods:a"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mod_that_moved_comes_from_its_new_source() {
+        // (27.12: Map sync and Main menu went from one source to another)
+        let (mut app, dir) = launcher("moved");
+        let game = app.game().unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("ue4ss/Mods/A/manifest.lua", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"return {version='1.0.0',mod='a2',source='you/mods'}").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        install::write_atomic(&crate::registry::path(&game, "you/mods:a2", "1.0.0"), &bytes).unwrap();
+        let mut there = crate::mods::Mod { folders: vec!["A".into()], ..Default::default() };
+        there.versions.insert("1.0.0".into(), crate::mods::Version { sha256: install::sha256_hex(&bytes), ..Default::default() });
+        app.config.sources.push(crate::config::Source { name: "you/mods".into(), token: None });
+        app.indexes.insert("you/mods".into(), Ok(Index { mods: [("a2".to_string(), there)].into_iter().collect() }));
+        app.config.tracks.insert("me/mods:a".into(), "latest".into());
+        let preset = |v: &str| Preset { name: v.into(), mods: [("me/mods:a".to_string(), v.to_string())].into_iter().collect(), ..Default::default() };
+        app.config.presets = vec![preset("latest"), preset("1.0.0"), preset("1.1.0")];
+        // Both sources list it: nothing moved.
+        app.read_installed();
+        assert!(app.moved.is_empty() && app.config.tracks.contains_key("me/mods:a"));
+        app.indexes.get_mut("me/mods").unwrap().as_mut().unwrap().mods.remove("a");
+        app.read_installed();
+        assert_eq!(app.unlisted("me/mods:a"), "moved to you/mods");
+        assert_eq!(app.config.tracks, [("you/mods:a2".to_string(), "latest".to_string())].into_iter().collect());
+        assert_eq!(app.config.presets.iter().map(|p| p.mods.keys().next().unwrap().as_str()).collect::<Vec<_>>(),
+            ["you/mods:a2", "you/mods:a2", "me/mods:a"], "a version only the library has stays what it was");
+        assert_eq!(app.updates(), [("you/mods:a2".to_string(), "1.0.0".to_string())].into_iter().collect());
+        // Any change brings it from there, told as one row.
+        app.choose("me/mods:b", Choice::Version("1.0.0".into()));
+        app.apply_choices();
+        let rows: Vec<_> = app.proposal.as_ref().unwrap().changes.iter().map(|c| (c.key.as_str(), c.from.as_deref(), c.to.as_deref(), c.why.as_str())).collect();
+        assert_eq!(rows, [("me/mods:b", None, Some("1.0.0"), "your choice"), ("you/mods:a2", Some("1.0.0"), Some("1.0.0"), "moved to you/mods")]);
+        app.accept();
+        finish(&mut app);
+        assert_eq!(app.installed.keys().collect::<Vec<_>>(), ["me/mods:b", "you/mods:a2"]);
+        assert!(std::fs::read_to_string(game.root.join("ue4ss/Mods/A/manifest.lua")).unwrap().contains("you/mods"), "its files are the new source's");
+        assert!(app.updates().is_empty() && app.local_keys().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

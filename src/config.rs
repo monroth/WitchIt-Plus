@@ -138,6 +138,22 @@ impl Config {
         self.sources.iter().find(|s| s.name == source)?.token.as_deref().and_then(crate::secret::open)
     }
 
+    /// What the presets and the tracks say of a mod that moved to another source (old key -> new key) is said of
+    /// it there, a preset's entry when the new source has it (`has`). Did anything change?
+    pub fn follow(&mut self, moved: &BTreeMap<String, String>, has: impl Fn(&str, &str) -> bool) -> bool {
+        let mut changed = false;
+        for (old, new) in moved {
+            if let Some(track) = self.tracks.remove(old) { self.tracks.entry(new.clone()).or_insert(track); changed = true }
+            for preset in &mut self.presets {
+                let Some(v) = preset.mods.get(old).filter(|v| has(new, v)).cloned() else { continue };
+                preset.mods.remove(old);
+                preset.mods.entry(new.clone()).or_insert(v);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Keep a preset under its name, or "name (2)" … when another preset has the name already.
     /// A set kept already is not added again.
     pub fn add_preset(&mut self, mut preset: Preset) -> bool {

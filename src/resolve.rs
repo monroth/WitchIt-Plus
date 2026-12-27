@@ -169,10 +169,10 @@ impl<'a> Catalog<'a> {
     }
 }
 
-/// Local builds in the library: key -> version -> what it needs (key -> condition, "" for any).
+/// What only the library has: key -> version -> what it needs (key -> condition, "" for any).
 pub type Builds = BTreeMap<String, BTreeMap<String, Vec<(String, String)>>>;
 
-/// Every version that can be had: the sources' and the library's local builds (registry::offer
+/// Every version that can be had: the sources' and those only the library has (registry::offer
 /// puts it together, for the app and its tests alike).
 pub struct Offer<'a> {
     pub catalog: Catalog<'a>,
@@ -205,7 +205,7 @@ pub fn check(offer: &Offer, chosen: &BTreeMap<String, String>) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (key, version) in chosen {
         if !offer.has(key, version) {
-            let text = if offer.catalog.get(key).is_none() && !offer.builds.contains_key(key) { "its source does not list it".to_string() }
+            let text = if offer.catalog.get(key).is_none() && !offer.builds.contains_key(key) { "neither its source nor your library has it".to_string() }
                 else { format!("version {version} is neither in its source nor in your library") };
             problems.push(Problem { key: key.clone(), needs: None, text });
             continue;

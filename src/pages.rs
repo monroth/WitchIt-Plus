@@ -17,6 +17,14 @@ fn choice_label(choice: &Choice) -> String {
     }
 }
 
+/// A card that takes clicks as a whole; what stands on it (buttons, lists) takes its own first.
+fn clickable<R>(ui: &mut egui::Ui, key: &str, frame: egui::Frame, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    ui.scope_builder(egui::UiBuilder::new().id_salt(("card", key)).sense(egui::Sense::click()), |ui| {
+        ui.style_mut().interaction.selectable_labels = false; // (a click on the text is one on the card)
+        frame.show(ui, add).inner
+    })
+}
+
 fn short_version(v: &str) -> String {
     if let Some((base, _)) = v.split_once("-nightly.") {
         format!("v{base}-N")
@@ -337,7 +345,8 @@ impl App {
                         ui.label(bold(format!("Witch It+ {version} is available")).color(theme::TEAL));
                         ui.label(RichText::new(format!("(current: {})", crate::update::VERSION)).small().color(theme::MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_btn(ui, "Update & restart", theme::TEAL, true).clicked() { self.update_launcher() }
+                            let updating = self.updating_launcher();
+                            if accent_btn(ui, if updating { "Updating…" } else { "Update & restart" }, theme::TEAL, !updating).clicked() { self.update_launcher() }
                         });
                     });
                 });
@@ -600,7 +609,7 @@ impl App {
                             ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.set_width(col_w);
                                 ui.set_max_width(col_w);
-                                let resp = frame.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                                let resp = clickable(ui, &preset.name, frame.inner_margin(egui::Margin::same(12)), |ui| {
                                     let inner_w = (col_w - 26.0).max(120.0);
                                     ui.set_width(inner_w);
                                     ui.set_max_width(inner_w);
@@ -634,7 +643,7 @@ impl App {
                                         ui.add(egui::Label::new(RichText::new(preview).size(11.5).color(theme::MUTED)).wrap());
                                         ui.label(RichText::new(format!("{total} total ({} mods + {libs} libs)", total - libs)).size(10.5).color(theme::DIM));
                                     });
-                                }).response.interact(egui::Sense::click());
+                                }).response;
                                 if resp.on_hover_text("Click to review and switch to this preset").clicked() {
                                     picked = Some(preset.clone());
                                 }
@@ -845,11 +854,13 @@ impl App {
 
                     // Local mods section
                     if !local_keys.is_empty() && (self.mods_tab == ModsTab::All || self.mods_tab == ModsTab::Installed) {
-                        ui.add_space(10.0);
-                        eyebrow(ui, "Local mods");
-                        ui.add_space(3.0);
-                        for key in &local_keys {
-                            self.local_discovery_card(ui, key);
+                        for (title, local) in [("Unlisted mods", false), ("Local mods", true)] {
+                            let keys: Vec<&String> = local_keys.iter().filter(|k| self.is_local(k) == local).collect();
+                            if keys.is_empty() { continue }
+                            ui.add_space(10.0);
+                            eyebrow(ui, title);
+                            ui.add_space(3.0);
+                            for key in keys { self.local_discovery_card(ui, key); }
                         }
                     }
                 });
@@ -937,7 +948,7 @@ impl App {
         };
 
         let inner_w = (width - 26.0).max(160.0);
-        let inner_resp = frame.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        let inner_resp = clickable(ui, key, frame.inner_margin(egui::Margin::same(12)), |ui| {
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.set_min_height(114.0);
@@ -1010,24 +1021,35 @@ impl App {
             } else if let Some(default_c) = self.default_install_choice(m) {
                 self.choose(key, default_c);
             }
-        } else if inner_resp.response.interact(egui::Sense::click()).clicked() {
+        } else if inner_resp.response.clicked() {
             self.selected_mod = Some(key.to_string());
         }
+    }
+
+    /// Of the mods no source lists: is this one a local build (not a version some source had)?
+    fn is_local(&self, key: &str) -> bool { self.installed.get(key).is_none_or(|v| resolve::dev(v)) }
+
+    /// What becomes of an installed mod no source lists.
+    fn unlisted_note(&self, key: &str) -> String {
+        let why = self.unlisted(key);
+        let next = if self.moved.contains_key(key) { "It comes from there with your next change." } else { "It stays as it is, without updates." };
+        format!("{}{}. {next}", why[..1].to_uppercase(), &why[1..])
     }
 
     fn local_discovery_card(&mut self, ui: &mut egui::Ui, key: &str) {
         let selected = self.selected_mod.as_deref() == Some(key);
         let frame = if selected { card_accent(theme::TEAL) } else { card() };
-        let resp = frame.inner_margin(egui::Margin::same(11)).show(ui, |ui| {
+        let resp = clickable(ui, key, frame.inner_margin(egui::Margin::same(11)), |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(bold(resolve::split(key).1).size(13.5));
-                badge(ui, "Local", theme::MUTED, "Not from a source: built or copied into the game.");
+                if self.is_local(key) { badge(ui, "Local", theme::MUTED, "Not from a source: built or copied into the game."); }
+                else { badge(ui, if self.moved.contains_key(key) { "Moved" } else { "Unlisted" }, theme::ORANGE, &self.unlisted_note(key)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.version_choice_compact(ui, key, None);
                 });
             });
-        }).response.interact(egui::Sense::click());
+        }).response;
         if resp.clicked() { self.selected_mod = Some(key.to_string()); }
         ui.add_space(5.0);
     }
@@ -1067,7 +1089,7 @@ impl App {
 
             ui.add_space(8.0);
             eyebrow(ui, "Version / Track");
-            self.version_choice_compact(ui, &key, Some(&m));
+            self.version_choice(ui, &key, Some(&m));
 
             let chosen = self.chosen(&key);
             let active_ver = chosen.version().cloned()
@@ -1136,24 +1158,28 @@ impl App {
             }
         } else {
             // Local mod inspector
-            eyebrow(ui, "Local mod");
+            let local = self.is_local(&key);
+            eyebrow(ui, if local { "Local mod" } else { "Unlisted mod" });
             ui.label(bold(id).size(17.5).color(Color32::WHITE));
-            ui.label(RichText::new("Built or copied locally — not managed by a remote source.").size(12.0).color(theme::MUTED));
+            let note = if local { "Built or copied locally — not managed by a remote source.".to_string() } else { self.unlisted_note(&key) };
+            ui.label(RichText::new(note).size(12.0).color(theme::MUTED));
             ui.add_space(8.0);
             eyebrow(ui, "Version");
-            self.version_choice_compact(ui, &key, None);
+            self.version_choice(ui, &key, None);
         }
     }
 
-    /// Local builds of a mod in the library, newest first.
-    fn builds(&self, key: &str) -> Vec<String> {
-        self.library.iter().filter(|e| e.key == key && resolve::dev(&e.version)).rev().map(|e| e.version.clone()).collect()
+    /// The versions of a mod only the library has, newest first: its local builds, all of one no source lists.
+    fn builds(&self, key: &str, listed: bool) -> Vec<String> {
+        self.library.iter().filter(|e| e.key == key && (!listed || resolve::dev(&e.version))).rev().map(|e| e.version.clone()).collect()
     }
 
-    fn version_choice_compact(&mut self, ui: &mut egui::Ui, key: &str, m: Option<&Mod>) {
-        let installed = self.installed_choice(key);
-        let chosen = self.chosen(key);
-        let builds = self.builds(key);
+    fn version_choice_compact(&mut self, ui: &mut egui::Ui, key: &str, m: Option<&Mod>) -> Choice {
+        let now = self.installed_choice(key);
+        // (a mod no source lists follows nothing: it is just its version)
+        let plain = |c: Choice| match c { Choice::Track(_, v) if m.is_none() => Choice::Version(v), c => c };
+        let (installed, chosen) = (plain(now.clone()), plain(self.chosen(key)));
+        let builds = self.builds(key, m.is_some());
         let mut selected = chosen.clone();
         let named = |c: &Choice| if *c == installed { format!("{} (installed)", choice_label(c)) } else { choice_label(c) };
         let width = ui.available_width().clamp(160.0, 236.0);
@@ -1183,11 +1209,17 @@ impl App {
                 for v in &builds {
                     let c = Choice::Version(v.clone());
                     ui.selectable_value(&mut selected, c.clone(), named(&c))
-                        .on_hover_text("Local build stored in your Library.");
+                        .on_hover_text(if resolve::dev(v) { "Local build stored in your Library." } else { "Stored in your Library." });
                 }
             }
         });
-        if selected != chosen { self.choose(key, selected) }
+        if selected != chosen { self.choose(key, if selected == installed { now } else { selected }) }
+        installed
+    }
+
+    /// The inspector's version list, with what is installed now while another choice waits.
+    fn version_choice(&mut self, ui: &mut egui::Ui, key: &str, m: Option<&Mod>) {
+        let installed = self.version_choice_compact(ui, key, m);
         if installed != Choice::None && self.pending.contains_key(key) {
             ui.label(RichText::new(format!("Currently installed: {}", choice_label(&installed))).size(11.0).color(theme::ORANGE));
         }
@@ -1306,11 +1338,8 @@ impl App {
                     }
                     let mut lost: BTreeMap<String, Vec<String>> = BTreeMap::new();
                     for (k, v) in preset.mods.iter().filter(|(k, v)| !self.available(k, v)) {
-                        let source = resolve::split(k).0;
-                        let why = if source == "local" || resolve::dev(v) { "local builds no longer in Library".to_string() }
-                            else if !self.config.sources.iter().any(|s| s.name == source) { format!("source {source} is not added (Sources)") }
-                            else if !matches!(self.indexes.get(source), Some(Ok(_))) { format!("source {source} could not be read (check token)") }
-                            else { format!("removed from {source} and not in Library") };
+                        let why = if resolve::split(k).0 == "local" || resolve::dev(v) { "local builds no longer in Library".to_string() }
+                            else { format!("{}, not in Library", self.unlisted(k)) };
                         lost.entry(why).or_default().push(format!("{} {v}", resolve::split(k).1));
                     }
                     for (why, mods) in &lost {
@@ -1782,9 +1811,45 @@ fn change_rows(catalog: &Catalog, changes: &[resolve::Change]) -> Vec<ChangeRow>
         let text = match (&c.from, &c.to) {
             (None, Some(to)) => format!("+ {to}"),
             (Some(from), None) => format!("- {from}"),
+            (Some(from), Some(to)) if from == to => to.clone(),
             (Some(from), Some(to)) => format!("{from}  ->  {to}"),
             (None, None) => String::new(),
         };
         ChangeRow { name: name_of(catalog, &c.key), text, why: c.why.clone() }
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clicks at a point of a card with a button and a text on it: (card clicked, button clicked).
+    fn click(at: fn(egui::Rect, egui::Rect, egui::Rect) -> egui::Pos2) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let mut rects = [egui::Rect::NOTHING; 3];
+        let mut hit = (false, false);
+        for step in 0..4 {
+            let pos = at(rects[0], rects[1], rects[2]);
+            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let events = match step { 0 => vec![], 1 => vec![egui::Event::PointerMoved(pos)], 2 => vec![press(true)], _ => vec![press(false)] };
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let card = clickable(ui, "a", card(), |ui| {
+                        ui.set_min_size(Vec2::new(300.0, 100.0));
+                        (ui.label("text").rect, ui.button("button"))
+                    });
+                    rects = [card.response.rect, card.inner.0, card.inner.1.rect];
+                    hit = (hit.0 || card.response.clicked(), hit.1 || card.inner.1.clicked());
+                });
+            });
+        }
+        hit
+    }
+
+    #[test]
+    fn a_cards_button_is_clicked_before_the_card() {
+        assert_eq!(click(|_, _, button| button.center()), (false, true));
+        assert_eq!(click(|_, text, _| text.center()), (true, false));
+        assert_eq!(click(|card, _, _| card.right_bottom() - Vec2::splat(20.0)), (true, false));
+    }
 }

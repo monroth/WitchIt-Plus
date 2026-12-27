@@ -24,7 +24,7 @@ impl eframe::App for app::App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick();
         self.draw(ctx);
-        let soon = self.busy() || self.indexes.len() < self.config.sources.len();
+        let soon = self.busy() || self.updating_launcher() || self.indexes.len() < self.config.sources.len();
         ctx.request_repaint_after(if soon { Duration::from_millis(200) } else { Duration::from_secs(2) });
     }
 }

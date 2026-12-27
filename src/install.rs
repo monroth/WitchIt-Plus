@@ -28,7 +28,7 @@ const ZIP_CAP: u64 = 1024 * 1024 * 1024;
 pub struct Wanted {
     /// The mod ("owner/repo:id", or "local:<folder>").
     pub key: String,
-    /// Where its files come from: its source, or "local" (a local build in the library).
+    /// Its source, or "local" (a local build in the library).
     pub source: String,
     pub id: String,
     pub version: String,
@@ -36,18 +36,19 @@ pub struct Wanted {
     pub folders: Vec<String>,
 }
 
-/// The wanted set for chosen versions (key -> version): a local build from the library, any other
-/// version from its source's index.
+/// The wanted set for chosen versions (key -> version): a local build and a version of a mod no source
+/// lists from the library, any other from its source's index.
 pub fn wanted(game: &Game, indexes: &BTreeMap<String, Index>, chosen: &BTreeMap<String, String>) -> Result<Vec<Wanted>, String> {
     chosen.iter().map(|(key, version)| {
         let (source, id) = crate::resolve::split(key);
-        if crate::resolve::dev(version) {
+        let dev = crate::resolve::dev(version);
+        let Some(m) = indexes.get(source).and_then(|i| i.mods.get(id)).filter(|_| !dev) else {
             let path = crate::registry::path(game, key, version);
-            let sha256 = file_sha256(&path).ok_or(format!("{id} {version}: the local build is not in the library"))?;
+            let sha256 = file_sha256(&path).ok_or(format!("{id} {version}: neither a source nor the library has it"))?;
             let folders = crate::registry::folders_of(&path)?;
-            return Ok(Wanted { key: key.clone(), source: "local".into(), id: id.into(), version: version.clone(), sha256, folders });
-        }
-        let m = indexes.get(source).and_then(|i| i.mods.get(id)).ok_or(format!("{key}: not in its source"))?;
+            let source = if dev { "local" } else { source };
+            return Ok(Wanted { key: key.clone(), source: source.into(), id: id.into(), version: version.clone(), sha256, folders });
+        };
         let v = m.versions.get(version).ok_or(format!("{key}: no version {version}"))?;
         let folders = if v.folders.is_empty() { m.folders.clone() } else { v.folders.clone() };
         Ok(Wanted { key: key.clone(), source: source.into(), id: id.into(), version: version.clone(), sha256: v.sha256.clone(), folders })

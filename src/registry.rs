@@ -151,16 +151,19 @@ fn collect(dir: &Path, prefix: &str, deep: bool, out: &mut BTreeMap<String, Path
     }
 }
 
-/// A local build's own folder (its manifest's) and the mods its manifest needs, read from its archive.
+/// A version's own folder (that of the manifest naming its mod; an early release's names none: its first)
+/// and the mods its manifest needs, read from its archive.
 fn manifest_of(entry: &Entry) -> Option<(String, Vec<String>)> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(&entry.path).ok()?).ok()?;
     let names: Vec<String> = zip.file_names().map(str::to_string).collect();
-    names.iter().find_map(|name| {
+    let mut manifests: Vec<(bool, String, Vec<String>)> = names.iter().filter_map(|name| {
         let folder = name.strip_prefix("ue4ss/Mods/")?.strip_suffix("/manifest.lua")?;
         let mut text = String::new();
         zip.by_name(name).ok()?.read_to_string(&mut text).ok()?;
-        (crate::mods::manifest_key(&text, folder) == entry.key).then(|| (folder.to_string(), crate::mods::manifest_list(&text, "needs")))
-    })
+        Some((crate::mods::manifest_key(&text, folder) != entry.key, folder.to_string(), crate::mods::manifest_list(&text, "needs")))
+    }).collect();
+    manifests.sort();
+    manifests.into_iter().next().map(|(_, folder, needs)| (folder, needs))
 }
 
 /// The mod folders an archive writes (ue4ss/Mods/<folder>/...).
@@ -172,11 +175,16 @@ pub fn folders_of(path: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Every version that can be had: the sources' and the library's local builds with what their
-/// manifests need (a needed folder is the mod a source lists with it, else a local build's).
+/// Every version that can be had: the sources' and those only the library has - local builds, and the
+/// versions of a mod no source lists (TODO 434: one taken out of its source held up every change) - with
+/// what their manifests need (a needed folder is the mod a source lists with it, else the library's: the
+/// installed one before others).
 pub fn offer<'a>(game: &Game, catalog: Catalog<'a>) -> Offer<'a> {
-    let read: Vec<(Entry, String, Vec<String>)> = list(game).into_iter().filter(|e| resolve::dev(&e.version))
+    let mut read: Vec<(Entry, String, Vec<String>)> = list(game).into_iter()
+        .filter(|e| resolve::dev(&e.version) || catalog.get(&e.key).is_none())
         .filter_map(|e| manifest_of(&e).map(|(folder, needs)| (e, folder, needs))).collect();
+    let ledger = game.ledger();
+    read.sort_by_key(|(e, ..)| ledger["mods"][&e.key]["version"] == e.version.as_str());
     let local: BTreeMap<String, String> = read.iter().map(|(e, folder, _)| (folder.to_ascii_lowercase(), e.key.clone())).collect();
     let key_of = |folder: &str| catalog.by_folder(folder).or_else(|| local.get(&folder.to_ascii_lowercase()).cloned())
         .unwrap_or_else(|| format!("local:{folder}"));
@@ -185,6 +193,22 @@ pub fn offer<'a>(game: &Game, catalog: Catalog<'a>) -> Offer<'a> {
         builds.entry(e.key.clone()).or_default().insert(e.version.clone(), needs.iter().map(|n| (key_of(n), String::new())).collect());
     }
     Offer { catalog, builds }
+}
+
+/// Keep an installed version in the library (its files as they are in the game) when it is not there.
+pub fn keep_installed(game: &Game, key: &str, version: &str) -> Result<(), String> {
+    let ledger = game.ledger();
+    let files = ledger["mods"][key]["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str())
+        .map(|f| (f.to_string(), install::placed(&game.root, f))).filter(|(_, path)| path.is_file()).collect();
+    keep(game, &Build { key: key.to_string(), version: version.to_string(), files })
+}
+
+/// The mods of the library that moved to another source: their own is read and lists them no more, and another
+/// lists a mod with their folder. Old key -> new key.
+pub fn moved(game: &Game, catalog: &Catalog) -> BTreeMap<String, String> {
+    list(game).iter()
+        .filter(|e| catalog.indexes.contains_key(resolve::split(&e.key).0) && catalog.get(&e.key).is_none())
+        .filter_map(|e| Some((e.key.clone(), catalog.by_folder(&manifest_of(e)?.0)?))).collect()
 }
 
 /// Which presets name each version: (key, version) -> preset names. A preset following a track
